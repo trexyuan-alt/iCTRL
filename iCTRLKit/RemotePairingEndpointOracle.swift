@@ -1,32 +1,423 @@
 import Foundation
 import dnssd
 
-private struct RemotePairingService {
-    let name: String
-    let type: String
+private struct RemotePairingServiceKey: Hashable {
+    let interfaceIndex: UInt32
+    let serviceName: String
+    let regtype: String
     let domain: String
 }
 
-private final class RemotePairingBrowseState {
-    let lock = NSLock()
-    var services: [String: RemotePairingService] = [:]
+private enum RemotePairingGenerationState {
+    case resolving
+    case valid
+    case invalid
 }
 
-private final class RemotePairingResolveState {
-    let lock = NSLock()
-    var result: [String: JSONValue]?
-    var error: JSONRPCError?
-    let done = DispatchSemaphore(value: 0)
-    var signaled = false
+private struct RemotePairingGeneration {
+    let generation: UInt64
+    let key: RemotePairingServiceKey?
+    let discoveredAt: Date
+    var resolvedAt: Date?
+    var identifier: String?
+    var authTag: String?
+    var port: Int?
+    var wireProtocolVersion: String?
+    var source: String
+    var state: RemotePairingGenerationState
+    var invalidatedAt: Date?
+    var invalidationReason: String?
+}
 
-    func finish(result: [String: JSONValue]? = nil, error: JSONRPCError? = nil) {
+private final class RemotePairingResolveContext {
+    let publisher: RemotePairingPublisherState
+    let key: RemotePairingServiceKey
+    let generation: UInt64
+    let id = UUID()
+
+    init(publisher: RemotePairingPublisherState, key: RemotePairingServiceKey, generation: UInt64) {
+        self.publisher = publisher
+        self.key = key
+        self.generation = generation
+    }
+}
+
+private final class RemotePairingPublisherState {
+    let publisherInstanceID = UUID().uuidString
+    let queue = DispatchQueue(label: "com.openminis.ictrl.remotepairing-oracle")
+    private let lock = NSLock()
+    private var browseRef: DNSServiceRef?
+    private var startError: String?
+    private var nextGeneration: UInt64 = 0
+    private var active: [RemotePairingServiceKey: UInt64] = [:]
+    private var generations: [UInt64: RemotePairingGeneration] = [:]
+    private var cachedGeneration: UInt64?
+    private var resolveRefs: [UUID: DNSServiceRef] = [:]
+    private var ambiguityGeneration: UInt64?
+    private var wasAmbiguous = false
+
+    func startIfNeeded() {
         lock.lock()
-        guard !signaled else { lock.unlock(); return }
-        signaled = true
-        self.result = result
-        self.error = error
+        if browseRef != nil || startError != nil {
+            lock.unlock()
+            return
+        }
         lock.unlock()
-        done.signal()
+
+        var ref: DNSServiceRef?
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        let error = DNSServiceBrowse(
+            &ref, 0, 0,
+            "_remotepairing._tcp", "local.",
+            remotePairingBrowseCallback, context
+        )
+        guard error == kDNSServiceErr_NoError, let ref else {
+            lock.lock()
+            startError = "DNS_SD_BROWSE_START_FAILED_\(error)"
+            lock.unlock()
+            return
+        }
+        guard DNSServiceSetDispatchQueue(ref, queue) == kDNSServiceErr_NoError else {
+            DNSServiceRefDeallocate(ref)
+            lock.lock()
+            startError = "DNS_SD_BROWSE_QUEUE_FAILED"
+            lock.unlock()
+            return
+        }
+        lock.lock()
+        browseRef = ref
+        lock.unlock()
+    }
+
+    private func allocateGenerationLocked(
+        key: RemotePairingServiceKey?,
+        discoveredAt: Date,
+        source: String,
+        state: RemotePairingGenerationState
+    ) -> UInt64 {
+        nextGeneration &+= 1
+        if nextGeneration == 0 { nextGeneration = 1 }
+        let generation = nextGeneration
+        generations[generation] = RemotePairingGeneration(
+            generation: generation,
+            key: key,
+            discoveredAt: discoveredAt,
+            resolvedAt: nil,
+            identifier: nil,
+            authTag: nil,
+            port: nil,
+            wireProtocolVersion: nil,
+            source: source,
+            state: state,
+            invalidatedAt: nil,
+            invalidationReason: nil
+        )
+        return generation
+    }
+
+    func handleBrowse(
+        flags: DNSServiceFlags,
+        interfaceIndex: UInt32,
+        serviceName: String,
+        regtype: String,
+        domain: String
+    ) {
+        let key = RemotePairingServiceKey(
+            interfaceIndex: interfaceIndex,
+            serviceName: serviceName,
+            regtype: regtype,
+            domain: domain
+        )
+        if flags & DNSServiceFlags(kDNSServiceFlagsAdd) != 0 {
+            handleAdd(key)
+        } else {
+            handleRemove(key)
+        }
+    }
+
+    private func handleAdd(_ key: RemotePairingServiceKey) {
+        let generation: UInt64
+        lock.lock()
+        if let existing = active[key],
+           let record = generations[existing],
+           record.state != .invalid {
+            generation = existing
+        } else {
+            generation = allocateGenerationLocked(
+                key: key, discoveredAt: Date(), source: "NEW_RESOLVE", state: .resolving
+            )
+            active[key] = generation
+        }
+        lock.unlock()
+        startResolve(key: key, generation: generation)
+    }
+
+    private func startResolve(key: RemotePairingServiceKey, generation: UInt64) {
+        let resolveContext = RemotePairingResolveContext(
+            publisher: self, key: key, generation: generation
+        )
+        let opaque = Unmanaged.passRetained(resolveContext).toOpaque()
+        var ref: DNSServiceRef?
+        let error = DNSServiceResolve(
+            &ref, 0, key.interfaceIndex,
+            key.serviceName, key.regtype, key.domain,
+            remotePairingResolveCallback, opaque
+        )
+        guard error == kDNSServiceErr_NoError, let ref else {
+            Unmanaged<RemotePairingResolveContext>.fromOpaque(opaque).release()
+            invalidate(key: key, generation: generation, reason: "DNS_SD_RESOLVE_START_FAILED")
+            return
+        }
+        lock.lock()
+        resolveRefs[resolveContext.id] = ref
+        lock.unlock()
+        guard DNSServiceSetDispatchQueue(ref, queue) == kDNSServiceErr_NoError else {
+            lock.lock()
+            resolveRefs.removeValue(forKey: resolveContext.id)
+            lock.unlock()
+            DNSServiceRefDeallocate(ref)
+            Unmanaged<RemotePairingResolveContext>.fromOpaque(opaque).release()
+            invalidate(key: key, generation: generation, reason: "DNS_SD_RESOLVE_QUEUE_FAILED")
+            return
+        }
+    }
+
+    func finishResolve(id: UUID, ref: DNSServiceRef?) {
+        lock.lock()
+        resolveRefs.removeValue(forKey: id)
+        lock.unlock()
+        if let ref { DNSServiceRefDeallocate(ref) }
+    }
+
+    func handleResolveFailure(
+        key: RemotePairingServiceKey,
+        generation: UInt64,
+        reason: String
+    ) {
+        invalidate(key: key, generation: generation, reason: reason)
+    }
+
+    func handleResolved(
+        key: RemotePairingServiceKey,
+        generation: UInt64,
+        identifier: String,
+        authTag: String,
+        port: Int,
+        wireProtocolVersion: String?
+    ) {
+        let now = Date()
+        lock.lock()
+        defer { lock.unlock() }
+        guard active[key] == generation, var record = generations[generation],
+              record.state != .invalid else { return }
+
+        if record.state == .valid {
+            let materialChanged =
+                record.identifier != identifier ||
+                record.authTag != authTag ||
+                record.port != port ||
+                record.wireProtocolVersion != wireProtocolVersion
+            guard materialChanged else { return }
+
+            record.state = .invalid
+            record.invalidatedAt = now
+            record.invalidationReason = "MATERIAL_CHANGE"
+            generations[generation] = record
+            if cachedGeneration == generation { cachedGeneration = nil }
+
+            let replacement = allocateGenerationLocked(
+                key: key, discoveredAt: now, source: "NEW_RESOLVE", state: .valid
+            )
+            active[key] = replacement
+            var next = generations[replacement]!
+            next.resolvedAt = now
+            next.identifier = identifier
+            next.authTag = authTag
+            next.port = port
+            next.wireProtocolVersion = wireProtocolVersion
+            generations[replacement] = next
+            cachedGeneration = replacement
+            return
+        }
+
+        record.state = .valid
+        record.resolvedAt = now
+        record.identifier = identifier
+        record.authTag = authTag
+        record.port = port
+        record.wireProtocolVersion = wireProtocolVersion
+        generations[generation] = record
+        cachedGeneration = generation
+    }
+
+    private func invalidate(key: RemotePairingServiceKey, generation: UInt64, reason: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard active[key] == generation, var record = generations[generation] else { return }
+        record.state = .invalid
+        record.invalidatedAt = Date()
+        record.invalidationReason = reason
+        generations[generation] = record
+        active.removeValue(forKey: key)
+        if cachedGeneration == generation { cachedGeneration = nil }
+    }
+
+    private func handleRemove(_ key: RemotePairingServiceKey) {
+        let now = Date()
+        lock.lock()
+        guard let generation = active.removeValue(forKey: key),
+              var record = generations[generation] else {
+            lock.unlock()
+            return
+        }
+        record.state = .invalid
+        record.invalidatedAt = now
+        record.invalidationReason = "DNS_SD_REMOVE"
+        generations[generation] = record
+        if cachedGeneration == generation { cachedGeneration = nil }
+
+        let remainingValid = active.compactMap { pair -> (RemotePairingServiceKey, UInt64, RemotePairingGeneration)? in
+            guard let candidate = generations[pair.value], candidate.state == .valid else { return nil }
+            return (pair.key, pair.value, candidate)
+        }
+        if wasAmbiguous && remainingValid.count == 1 {
+            let (remainingKey, oldGeneration, oldRecord) = remainingValid[0]
+            var invalidOld = oldRecord
+            invalidOld.state = .invalid
+            invalidOld.invalidatedAt = now
+            invalidOld.invalidationReason = "AMBIGUITY_EPOCH_ENDED"
+            generations[oldGeneration] = invalidOld
+
+            let replacement = allocateGenerationLocked(
+                key: remainingKey, discoveredAt: now, source: "NEW_RESOLVE", state: .valid
+            )
+            var next = generations[replacement]!
+            next.resolvedAt = now
+            next.identifier = oldRecord.identifier
+            next.authTag = oldRecord.authTag
+            next.port = oldRecord.port
+            next.wireProtocolVersion = oldRecord.wireProtocolVersion
+            generations[replacement] = next
+            active[remainingKey] = replacement
+            cachedGeneration = replacement
+            wasAmbiguous = false
+            ambiguityGeneration = nil
+        } else if remainingValid.isEmpty {
+            wasAmbiguous = false
+            ambiguityGeneration = nil
+        }
+        lock.unlock()
+    }
+
+    private func iso(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.string(from: date)
+    }
+
+    private func publicationLocked(_ record: RemotePairingGeneration) -> [String: JSONValue] {
+        var output: [String: JSONValue] = [
+            "publisher_instance_id": .string(publisherInstanceID),
+            "generation": .int(Int(record.generation)),
+            "state": .string(record.state == .valid ? "VALID" : "INVALID"),
+            "source": .string(record.source),
+            "discovered_at": .string(iso(record.discoveredAt)),
+            "service_type": .string("_remotepairing._tcp.local."),
+        ]
+        if let key = record.key {
+            output["service_name"] = .string(key.serviceName)
+            output["regtype"] = .string(key.regtype)
+            output["domain"] = .string(key.domain)
+            output["interface_index"] = .int(Int(key.interfaceIndex))
+        }
+        if let identifier = record.identifier { output["identifier"] = .string(identifier) }
+        if let authTag = record.authTag { output["authTag"] = .string(authTag) }
+        if let port = record.port { output["port"] = .int(port) }
+        if let wire = record.wireProtocolVersion, !wire.isEmpty {
+            output["wireProtocolVersion"] = .string(wire)
+        }
+        if let resolvedAt = record.resolvedAt {
+            output["resolved_at"] = .string(iso(resolvedAt))
+        }
+        if let invalidatedAt = record.invalidatedAt {
+            output["invalidated_at"] = .string(iso(invalidatedAt))
+        }
+        if let reason = record.invalidationReason {
+            output["invalidation_reason"] = .string(reason)
+        }
+        return output
+    }
+
+    private func publisherUnavailableLocked(reason: String) -> [String: JSONValue] {
+        let now = Date()
+        return [
+            "publisher_instance_id": .string(publisherInstanceID),
+            "generation": .int(0),
+            "state": .string("INVALID"),
+            "source": .string("PUBLISHER_STATE"),
+            "service_type": .string("_remotepairing._tcp.local."),
+            "invalidated_at": .string(iso(now)),
+            "invalidation_reason": .string(reason),
+        ]
+    }
+
+    func currentPublication() -> [String: JSONValue]? {
+        lock.lock()
+        defer { lock.unlock() }
+
+        if let error = startError {
+            return publisherUnavailableLocked(reason: error)
+        }
+
+        if let cached = cachedGeneration,
+           let record = generations[cached],
+           record.state == .valid,
+           active.values.contains(cached) {
+            let validCount = active.values.filter {
+                generations[$0]?.state == .valid
+            }.count
+            if validCount == 1 {
+                return publicationLocked(record)
+            }
+        }
+
+        let valid = active.compactMap { pair -> RemotePairingGeneration? in
+            guard let record = generations[pair.value], record.state == .valid else { return nil }
+            return record
+        }
+        if valid.count == 1, let record = valid.first {
+            cachedGeneration = record.generation
+            return publicationLocked(record)
+        }
+        if valid.count > 1 {
+            wasAmbiguous = true
+            if let generation = ambiguityGeneration,
+               let record = generations[generation] {
+                return publicationLocked(record)
+            }
+            let generation = allocateGenerationLocked(
+                key: nil, discoveredAt: Date(), source: "PUBLISHER_STATE", state: .invalid
+            )
+            var record = generations[generation]!
+            record.invalidatedAt = Date()
+            record.invalidationReason = "MULTIPLE_CURRENT_SERVICES"
+            generations[generation] = record
+            ambiguityGeneration = generation
+            cachedGeneration = nil
+            return publicationLocked(record)
+        }
+
+        let resolving = active.values.contains {
+            generations[$0]?.state == .resolving
+        }
+        if resolving { return nil }
+
+        if let latest = generations.keys.sorted().last,
+           let record = generations[latest],
+           record.state == .invalid {
+            return publicationLocked(record)
+        }
+        return publisherUnavailableLocked(reason: "NO_SERVICE_VISIBLE")
     }
 }
 
@@ -41,18 +432,15 @@ private func remotePairingBrowseCallback(
     _ context: UnsafeMutableRawPointer?
 ) {
     guard errorCode == kDNSServiceErr_NoError,
-          flags & DNSServiceFlags(kDNSServiceFlagsAdd) != 0,
           let context, let serviceName, let regtype, let replyDomain else { return }
-    let state = Unmanaged<RemotePairingBrowseState>.fromOpaque(context).takeUnretainedValue()
-    let service = RemotePairingService(
-        name: String(cString: serviceName),
-        type: String(cString: regtype),
+    let publisher = Unmanaged<RemotePairingPublisherState>.fromOpaque(context).takeUnretainedValue()
+    publisher.handleBrowse(
+        flags: flags,
+        interfaceIndex: interfaceIndex,
+        serviceName: String(cString: serviceName),
+        regtype: String(cString: regtype),
         domain: String(cString: replyDomain)
     )
-    let key = "\(service.name)|\(service.type)|\(service.domain)"
-    state.lock.lock()
-    state.services[key] = service
-    state.lock.unlock()
 }
 
 private func parseRemotePairingTXT(_ data: Data) -> [String: String] {
@@ -90,147 +478,74 @@ private func remotePairingResolveCallback(
     _ context: UnsafeMutableRawPointer?
 ) {
     guard let context else { return }
-    let state = Unmanaged<RemotePairingResolveState>.fromOpaque(context).takeUnretainedValue()
+    let resolveContext = Unmanaged<RemotePairingResolveContext>.fromOpaque(context).takeRetainedValue()
+    defer { resolveContext.publisher.finishResolve(id: resolveContext.id, ref: sdRef) }
+
     guard errorCode == kDNSServiceErr_NoError else {
-        state.finish(error: .serverError("RemotePairing Bonjour resolve failed (\(errorCode))"))
+        resolveContext.publisher.handleResolveFailure(
+            key: resolveContext.key,
+            generation: resolveContext.generation,
+            reason: "DNS_SD_RESOLVE_FAILED_\(errorCode)"
+        )
         return
     }
-
     var fields: [String: String] = [:]
     if let txtRecord, txtLen > 0 {
         fields = parseRemotePairingTXT(Data(bytes: txtRecord, count: Int(txtLen)))
     }
     guard let identifier = fields["identifier"], !identifier.isEmpty,
           let authTag = fields["authTag"], !authTag.isEmpty else {
-        state.finish(error: .serverError("RemotePairing endpoint metadata is incomplete"))
+        resolveContext.publisher.handleResolveFailure(
+            key: resolveContext.key,
+            generation: resolveContext.generation,
+            reason: "DNS_SD_RESOLVE_METADATA_INCOMPLETE"
+        )
         return
     }
 
-    var output: [String: JSONValue] = [
-        "port": .int(Int(UInt16(bigEndian: port))),
-        "identifier": .string(identifier),
-        "authTag": .string(authTag),
-        "service_type": .string("_remotepairing._tcp.local."),
-    ]
-    if let wire = fields["wireProtocolVersion"], !wire.isEmpty {
-        output["wireProtocolVersion"] = .string(wire)
-    }
-    state.finish(result: output)
+    resolveContext.publisher.handleResolved(
+        key: resolveContext.key,
+        generation: resolveContext.generation,
+        identifier: identifier,
+        authTag: authTag,
+        port: Int(UInt16(bigEndian: port)),
+        wireProtocolVersion: fields["wireProtocolVersion"]
+    )
 }
 
-/// Read-only local Bonjour lookup for this device's RemotePairing TCP #1 listener.
-///
-/// This does not open a RemotePairing connection and performs no control action.
-/// It only browses/resolves _remotepairing._tcp.local. and returns the current
-/// SRV port plus selected TXT metadata. If more than one distinct service is
-/// visible, it fails closed instead of guessing which device is this runner.
+/// Process-lifetime read-only Bonjour publisher for this device's RemotePairing
+/// TCP listener. Service truth is generation-scoped: REMOVE/replacement can
+/// invalidate a generation immediately and a cache can never resurrect it.
 enum RemotePairingEndpointOracle {
-    private static let serviceType = "_remotepairing._tcp"
-    private static let domain = "local."
-
-    // Runner authority heartbeats arrive much faster than a Bonjour browse can
-    // complete. Serialize cache misses and reuse a freshly authenticated endpoint
-    // for a short bounded window. Liveness still comes from the Companion :8200
-    // RPC itself on every heartbeat; stopping/killing the Companion therefore
-    // still revokes authority immediately.
+    private static let publisher = RemotePairingPublisherState()
     private static let resolveLock = NSLock()
-    private static let cacheLock = NSLock()
-    private static var cachedResult: [String: JSONValue]?
-    private static var cacheExpiresAt = Date.distantPast
-    private static let cacheTTL: TimeInterval = 5.0
 
     static func resolve() -> ([String: JSONValue]?, JSONRPCError?) {
-        cacheLock.lock()
-        if let cached = cachedResult, Date() < cacheExpiresAt {
-            cacheLock.unlock()
-            return (cached, nil)
-        }
-        cacheLock.unlock()
-
         resolveLock.lock()
         defer { resolveLock.unlock() }
 
-        // Another request may have populated the cache while this caller waited.
-        cacheLock.lock()
-        if let cached = cachedResult, Date() < cacheExpiresAt {
-            cacheLock.unlock()
-            return (cached, nil)
-        }
-        cacheLock.unlock()
-        let queue = DispatchQueue(label: "com.openminis.ictrl.remotepairing-oracle")
-        let browse = RemotePairingBrowseState()
-        var browseRef: DNSServiceRef?
-        let browseContext = Unmanaged.passUnretained(browse).toOpaque()
+        publisher.startIfNeeded()
 
-        let browseError = DNSServiceBrowse(
-            &browseRef, 0, 0, serviceType, domain,
-            remotePairingBrowseCallback, browseContext
-        )
-
-        guard browseError == kDNSServiceErr_NoError, let browseRef else {
-            return (nil, .serverError("RemotePairing Bonjour browse could not start (\(browseError))"))
-        }
-        guard DNSServiceSetDispatchQueue(browseRef, queue) == kDNSServiceErr_NoError else {
-            DNSServiceRefDeallocate(browseRef)
-            return (nil, .serverError("RemotePairing Bonjour browse could not attach to dispatch queue"))
+        // Give the process-lifetime browse/resolve pipeline one bounded chance to
+        // produce its current publication. This is observation only: no TCP1,
+        // pairing, PREWARM, retry, or control mutation occurs.
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline {
+            if let publication = publisher.currentPublication() {
+                return (publication, nil)
+            }
+            Thread.sleep(forTimeInterval: 0.05)
         }
 
-        // Collect a bounded snapshot. No retry and no network connection to the
-        // advertised service is made here.
-        Thread.sleep(forTimeInterval: 1.5)
-        // Deallocate on the callback queue and drain it before the local callback
-        // context can leave scope. This prevents a pending dnssd callback from
-        // racing teardown and dereferencing released Swift state.
-        queue.sync {
-            DNSServiceRefDeallocate(browseRef)
-        }
-
-        browse.lock.lock()
-        let services = Array(browse.services.values)
-        browse.lock.unlock()
-
-        guard !services.isEmpty else {
-            return (nil, .serverError("No _remotepairing._tcp.local. service is currently visible"))
-        }
-        guard services.count == 1, let service = services.first else {
-            return (nil, .serverError("Multiple RemotePairing services are visible; refusing to guess the current device"))
-        }
-
-        let resolved = RemotePairingResolveState()
-        var resolveRef: DNSServiceRef?
-        let resolveContext = Unmanaged.passUnretained(resolved).toOpaque()
-        let resolveError = DNSServiceResolve(
-            &resolveRef, 0, 0, service.name, service.type, service.domain,
-            remotePairingResolveCallback, resolveContext
-        )
-
-        guard resolveError == kDNSServiceErr_NoError, let resolveRef else {
-            return (nil, .serverError("RemotePairing Bonjour resolve could not start (\(resolveError))"))
-        }
-        guard DNSServiceSetDispatchQueue(resolveRef, queue) == kDNSServiceErr_NoError else {
-            DNSServiceRefDeallocate(resolveRef)
-            return (nil, .serverError("RemotePairing Bonjour resolve could not attach to dispatch queue"))
-        }
-
-        let wait = resolved.done.wait(timeout: .now() + 2.0)
-        queue.sync {
-            DNSServiceRefDeallocate(resolveRef)
-        }
-        guard wait == .success else {
-            return (nil, .serverError("RemotePairing Bonjour resolve timed out"))
-        }
-
-        resolved.lock.lock()
-        let result = resolved.result
-        let error = resolved.error
-        resolved.lock.unlock()
-
-        if let result, error == nil {
-            cacheLock.lock()
-            cachedResult = result
-            cacheExpiresAt = Date().addingTimeInterval(cacheTTL)
-            cacheLock.unlock()
-        }
-        return (result, error)
+        // An unresolved generation is not admissible endpoint truth.
+        return ([
+            "publisher_instance_id": .string(publisher.publisherInstanceID),
+            "generation": .int(0),
+            "state": .string("INVALID"),
+            "source": .string("PUBLISHER_STATE"),
+            "service_type": .string("_remotepairing._tcp.local."),
+            "invalidated_at": .string(ISO8601DateFormatter().string(from: Date())),
+            "invalidation_reason": .string("RESOLVE_PENDING_TIMEOUT"),
+        ], nil)
     }
 }
