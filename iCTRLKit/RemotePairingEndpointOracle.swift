@@ -14,6 +14,13 @@ private enum RemotePairingGenerationState {
     case invalid
 }
 
+private enum RemotePairingObserverState {
+    case healthy
+    case lost
+}
+
+typealias RemotePairingLifecycleHandler = ([String: JSONValue]) -> Void
+
 private struct RemotePairingGeneration {
     let generation: UInt64
     let key: RemotePairingServiceKey?
@@ -45,9 +52,13 @@ private final class RemotePairingResolveContext {
 private final class RemotePairingPublisherState {
     let publisherInstanceID = UUID().uuidString
     let queue = DispatchQueue(label: "com.openminis.ictrl.remotepairing-oracle")
+    private let queueKey = DispatchSpecificKey<UInt8>()
     private let lock = NSLock()
     private var browseRef: DNSServiceRef?
     private var startError: String?
+    private var observerState: RemotePairingObserverState = .lost
+    private var startAttempted = false
+    private var lifecycleHandler: RemotePairingLifecycleHandler?
     private var nextGeneration: UInt64 = 0
     private var active: [RemotePairingServiceKey: UInt64] = [:]
     private var generations: [UInt64: RemotePairingGeneration] = [:]
@@ -56,12 +67,47 @@ private final class RemotePairingPublisherState {
     private var ambiguityGeneration: UInt64?
     private var wasAmbiguous = false
 
+    init(lifecycleHandler: RemotePairingLifecycleHandler? = nil) {
+        self.lifecycleHandler = lifecycleHandler
+        queue.setSpecific(key: queueKey, value: 1)
+    }
+
+    func setLifecycleHandler(_ handler: RemotePairingLifecycleHandler?) {
+        lock.lock()
+        lifecycleHandler = handler
+        lock.unlock()
+    }
+
+    private func onAuthorityQueue<T>(_ body: () -> T) -> T {
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            return body()
+        }
+        return queue.sync(execute: body)
+    }
+
+    var authorityLost: Bool {
+        onAuthorityQueue {
+            lock.lock()
+            defer { lock.unlock() }
+            return startAttempted && (observerState == .lost || browseRef == nil)
+        }
+    }
+
+    private func emit(_ publication: [String: JSONValue]?) {
+        guard let publication else { return }
+        lock.lock()
+        let handler = lifecycleHandler
+        lock.unlock()
+        handler?(publication)
+    }
+
     func startIfNeeded() {
         lock.lock()
-        if browseRef != nil || startError != nil {
+        if browseRef != nil || startAttempted {
             lock.unlock()
             return
         }
+        startAttempted = true
         lock.unlock()
 
         var ref: DNSServiceRef?
@@ -74,19 +120,54 @@ private final class RemotePairingPublisherState {
         guard error == kDNSServiceErr_NoError, let ref else {
             lock.lock()
             startError = "DNS_SD_BROWSE_START_FAILED_\(error)"
+            observerState = .lost
+            let unavailable = publisherUnavailableLocked(reason: startError!)
             lock.unlock()
+            emit(unavailable)
             return
         }
         guard DNSServiceSetDispatchQueue(ref, queue) == kDNSServiceErr_NoError else {
             DNSServiceRefDeallocate(ref)
             lock.lock()
             startError = "DNS_SD_BROWSE_QUEUE_FAILED"
+            observerState = .lost
+            let unavailable = publisherUnavailableLocked(reason: startError!)
             lock.unlock()
+            emit(unavailable)
             return
         }
         lock.lock()
         browseRef = ref
+        startError = nil
+        observerState = .healthy
         lock.unlock()
+    }
+
+    func markLost(reason: String) {
+        onAuthorityQueue {
+            var ref: DNSServiceRef?
+            var pendingResolveRefs: [DNSServiceRef] = []
+            var publication: [String: JSONValue]?
+            lock.lock()
+            if observerState != .lost || !startAttempted {
+                observerState = .lost
+                startAttempted = true
+                startError = reason
+                ref = browseRef
+                browseRef = nil
+                pendingResolveRefs = Array(resolveRefs.values)
+                resolveRefs.removeAll()
+                publication = publisherUnavailableLocked(reason: reason)
+            }
+            lock.unlock()
+            if let ref { DNSServiceRefDeallocate(ref) }
+            pendingResolveRefs.forEach { DNSServiceRefDeallocate($0) }
+            emit(publication)
+        }
+    }
+
+    func handleObserverFatal(_ errorCode: DNSServiceErrorType) {
+        markLost(reason: "DNS_SD_BROWSE_RUNTIME_FAILED_\(errorCode)")
     }
 
     private func allocateGenerationLocked(
@@ -206,10 +287,14 @@ private final class RemotePairingPublisherState {
         wireProtocolVersion: String?
     ) {
         let now = Date()
+        var publications: [[String: JSONValue]] = []
         lock.lock()
-        defer { lock.unlock() }
-        guard active[key] == generation, var record = generations[generation],
-              record.state != .invalid else { return }
+        guard observerState == .healthy,
+              active[key] == generation, var record = generations[generation],
+              record.state != .invalid else {
+            lock.unlock()
+            return
+        }
 
         if record.state == .valid {
             let materialChanged =
@@ -217,13 +302,17 @@ private final class RemotePairingPublisherState {
                 record.authTag != authTag ||
                 record.port != port ||
                 record.wireProtocolVersion != wireProtocolVersion
-            guard materialChanged else { return }
+            guard materialChanged else {
+                lock.unlock()
+                return
+            }
 
             record.state = .invalid
             record.invalidatedAt = now
             record.invalidationReason = "MATERIAL_CHANGE"
             generations[generation] = record
             if cachedGeneration == generation { cachedGeneration = nil }
+            publications.append(publicationLocked(record))
 
             let replacement = allocateGenerationLocked(
                 key: key, discoveredAt: now, source: "NEW_RESOLVE", state: .valid
@@ -237,6 +326,24 @@ private final class RemotePairingPublisherState {
             next.wireProtocolVersion = wireProtocolVersion
             generations[replacement] = next
             cachedGeneration = replacement
+            let validCount = active.values.filter { generations[$0]?.state == .valid }.count
+            if validCount > 1 {
+                wasAmbiguous = true
+                let ambiguity = allocateGenerationLocked(
+                    key: nil, discoveredAt: now, source: "PUBLISHER_STATE", state: .invalid
+                )
+                var ambiguityRecord = generations[ambiguity]!
+                ambiguityRecord.invalidatedAt = now
+                ambiguityRecord.invalidationReason = "MULTIPLE_CURRENT_SERVICES"
+                generations[ambiguity] = ambiguityRecord
+                ambiguityGeneration = ambiguity
+                cachedGeneration = nil
+                publications.append(publicationLocked(ambiguityRecord))
+            } else {
+                publications.append(publicationLocked(next))
+            }
+            lock.unlock()
+            publications.forEach { emit($0) }
             return
         }
 
@@ -248,22 +355,47 @@ private final class RemotePairingPublisherState {
         record.wireProtocolVersion = wireProtocolVersion
         generations[generation] = record
         cachedGeneration = generation
+        let validCount = active.values.filter { generations[$0]?.state == .valid }.count
+        if validCount > 1 {
+            wasAmbiguous = true
+            let ambiguity = allocateGenerationLocked(
+                key: nil, discoveredAt: now, source: "PUBLISHER_STATE", state: .invalid
+            )
+            var ambiguityRecord = generations[ambiguity]!
+            ambiguityRecord.invalidatedAt = now
+            ambiguityRecord.invalidationReason = "MULTIPLE_CURRENT_SERVICES"
+            generations[ambiguity] = ambiguityRecord
+            ambiguityGeneration = ambiguity
+            cachedGeneration = nil
+            publications.append(publicationLocked(ambiguityRecord))
+        } else {
+            publications.append(publicationLocked(record))
+        }
+        lock.unlock()
+        publications.forEach { emit($0) }
     }
 
     private func invalidate(key: RemotePairingServiceKey, generation: UInt64, reason: String) {
         lock.lock()
-        defer { lock.unlock() }
-        guard active[key] == generation, var record = generations[generation] else { return }
+        guard active[key] == generation, var record = generations[generation] else {
+            lock.unlock()
+            return
+        }
         record.state = .invalid
         record.invalidatedAt = Date()
         record.invalidationReason = reason
         generations[generation] = record
         active.removeValue(forKey: key)
         if cachedGeneration == generation { cachedGeneration = nil }
+        let hasOtherValid = active.values.contains { generations[$0]?.state == .valid }
+        let publication = hasOtherValid ? nil : publicationLocked(record)
+        lock.unlock()
+        emit(publication)
     }
 
     private func handleRemove(_ key: RemotePairingServiceKey) {
         let now = Date()
+        var publications: [[String: JSONValue]] = []
         lock.lock()
         guard let generation = active.removeValue(forKey: key),
               var record = generations[generation] else {
@@ -275,6 +407,7 @@ private final class RemotePairingPublisherState {
         record.invalidationReason = "DNS_SD_REMOVE"
         generations[generation] = record
         if cachedGeneration == generation { cachedGeneration = nil }
+        publications.append(publicationLocked(record))
 
         let remainingValid = active.compactMap { pair -> (RemotePairingServiceKey, UInt64, RemotePairingGeneration)? in
             guard let candidate = generations[pair.value], candidate.state == .valid else { return nil }
@@ -287,6 +420,7 @@ private final class RemotePairingPublisherState {
             invalidOld.invalidatedAt = now
             invalidOld.invalidationReason = "AMBIGUITY_EPOCH_ENDED"
             generations[oldGeneration] = invalidOld
+            publications.append(publicationLocked(invalidOld))
 
             let replacement = allocateGenerationLocked(
                 key: remainingKey, discoveredAt: now, source: "NEW_RESOLVE", state: .valid
@@ -300,6 +434,7 @@ private final class RemotePairingPublisherState {
             generations[replacement] = next
             active[remainingKey] = replacement
             cachedGeneration = replacement
+            publications.append(publicationLocked(next))
             wasAmbiguous = false
             ambiguityGeneration = nil
         } else if remainingValid.isEmpty {
@@ -307,6 +442,7 @@ private final class RemotePairingPublisherState {
             ambiguityGeneration = nil
         }
         lock.unlock()
+        publications.forEach { emit($0) }
     }
 
     private func iso(_ date: Date) -> String {
@@ -365,6 +501,10 @@ private final class RemotePairingPublisherState {
         lock.lock()
         defer { lock.unlock() }
 
+        guard observerState == .healthy else {
+            return publisherUnavailableLocked(reason: startError ?? "PUBLISHER_AUTHORITY_LOST")
+        }
+
         if let error = startError {
             return publisherUnavailableLocked(reason: error)
         }
@@ -419,6 +559,52 @@ private final class RemotePairingPublisherState {
         }
         return publisherUnavailableLocked(reason: "NO_SERVICE_VISIBLE")
     }
+
+    func authorityProof(
+        nonce: String,
+        expectedPublisher: String,
+        expectedGeneration: UInt64
+    ) -> [String: JSONValue] {
+        onAuthorityQueue {
+            _ = expectedPublisher
+            lock.lock()
+            defer { lock.unlock() }
+
+            let observerHealthy = observerState == .healthy && browseRef != nil
+            var currentGeneration: UInt64 = 0
+            var generationState = "INVALID"
+            if observerHealthy {
+                let valid = active.values.compactMap { generation -> UInt64? in
+                    guard generations[generation]?.state == .valid else { return nil }
+                    return generation
+                }
+                if valid.count == 1, let only = valid.first {
+                    currentGeneration = only
+                    generationState = "VALID"
+                } else if valid.count > 1 {
+                    currentGeneration = valid.max() ?? 0
+                    generationState = "INVALID"
+                } else if let record = generations[expectedGeneration] {
+                    currentGeneration = expectedGeneration
+                    generationState = record.state == .valid ? "VALID" : "INVALID"
+                } else if let latest = generations.keys.max(), let record = generations[latest] {
+                    currentGeneration = latest
+                    generationState = record.state == .valid ? "VALID" : "INVALID"
+                }
+            } else if let record = generations[expectedGeneration] {
+                currentGeneration = expectedGeneration
+                generationState = record.state == .valid ? "VALID" : "INVALID"
+            }
+
+            return [
+                "nonce": .string(nonce),
+                "publisher_instance_id": .string(publisherInstanceID),
+                "observer_state": .string(observerHealthy ? "HEALTHY" : "LOST"),
+                "current_generation": .int(Int(currentGeneration)),
+                "generation_state": .string(generationState),
+            ]
+        }
+    }
 }
 
 private func remotePairingBrowseCallback(
@@ -431,9 +617,16 @@ private func remotePairingBrowseCallback(
     _ replyDomain: UnsafePointer<CChar>?,
     _ context: UnsafeMutableRawPointer?
 ) {
-    guard errorCode == kDNSServiceErr_NoError,
-          let context, let serviceName, let regtype, let replyDomain else { return }
+    guard let context else { return }
     let publisher = Unmanaged<RemotePairingPublisherState>.fromOpaque(context).takeUnretainedValue()
+    guard errorCode == kDNSServiceErr_NoError else {
+        publisher.handleObserverFatal(errorCode)
+        return
+    }
+    guard let serviceName, let regtype, let replyDomain else {
+        publisher.markLost(reason: "DNS_SD_BROWSE_RUNTIME_METADATA_INVALID")
+        return
+    }
     publisher.handleBrowse(
         flags: flags,
         interfaceIndex: interfaceIndex,
@@ -517,13 +710,70 @@ private func remotePairingResolveCallback(
 /// TCP listener. Service truth is generation-scoped: REMOVE/replacement can
 /// invalidate a generation immediately and a cache can never resurrect it.
 enum RemotePairingEndpointOracle {
-    private static let publisher = RemotePairingPublisherState()
+    private static let publisherLock = NSLock()
+    private static var lifecycleHandler: RemotePairingLifecycleHandler?
+    private static var publisher = RemotePairingPublisherState()
     private static let resolveLock = NSLock()
+
+    static func setLifecyclePublicationHandler(_ handler: RemotePairingLifecycleHandler?) {
+        publisherLock.lock()
+        lifecycleHandler = handler
+        let current = publisher
+        publisherLock.unlock()
+        current.setLifecycleHandler(handler)
+    }
+
+    private static func currentPublisher() -> RemotePairingPublisherState {
+        publisherLock.lock()
+        let current = publisher
+        let handler = lifecycleHandler
+        publisherLock.unlock()
+
+        guard current.authorityLost else { return current }
+
+        publisherLock.lock()
+        defer { publisherLock.unlock() }
+        if publisher === current {
+            publisher = RemotePairingPublisherState(lifecycleHandler: handler)
+        }
+        return publisher
+    }
+
+    private static func publisherSnapshot() -> RemotePairingPublisherState {
+        publisherLock.lock()
+        defer { publisherLock.unlock() }
+        return publisher
+    }
+
+    static func applicationBecameActive() {
+        currentPublisher().startIfNeeded()
+    }
+
+    static func applicationBecameInactive() {
+        publisherSnapshot().markLost(reason: "APPLICATION_INACTIVE")
+    }
+
+    static func shutdownObserver(reason: String = "OBSERVER_SHUTDOWN") {
+        publisherSnapshot().markLost(reason: reason)
+    }
+
+    static func authorityProof(
+        nonce: String,
+        expectedPublisher: String,
+        expectedGeneration: UInt64
+    ) -> [String: JSONValue] {
+        publisherSnapshot().authorityProof(
+            nonce: nonce,
+            expectedPublisher: expectedPublisher,
+            expectedGeneration: expectedGeneration
+        )
+    }
 
     static func resolve() -> ([String: JSONValue]?, JSONRPCError?) {
         resolveLock.lock()
         defer { resolveLock.unlock() }
 
+        let publisher = currentPublisher()
         publisher.startIfNeeded()
 
         // Give the process-lifetime browse/resolve pipeline one bounded chance to

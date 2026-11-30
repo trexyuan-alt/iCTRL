@@ -145,6 +145,28 @@ final class OwnerControlClient {
         ], completion: completion)
     }
 
+    /// Best-effort lifecycle publication for RemotePairing endpoint truth.
+    /// Delivery failure is intentionally terminal for this one publication:
+    /// admission safety comes from the later request-scoped authority proof.
+    func publishRemotePairingLifecycle(_ publication: [String: JSONValue]) {
+        let allowed = [
+            "publisher_instance_id", "generation", "state",
+            "service_name", "regtype", "domain", "interface_index",
+            "port", "identifier", "authTag", "wireProtocolVersion",
+            "discovered_at", "resolved_at", "source",
+            "invalidated_at", "invalidation_reason",
+        ]
+        var payload: [String: Any] = ["backend_identity": credential.identity]
+        for key in allowed {
+            if let value = publication[key] {
+                payload[key] = value.toAny()
+            }
+        }
+        send(endpoint: "publisher", payload: payload) { _ in
+            // One attempt only. Never retry, refresh, wake, or alter Owner authority.
+        }
+    }
+
     func status(completion: @escaping (Result<OwnerAuthorityStatus, Error>) -> Void) {
         guard let base = URL(string: credential.baseURL) else {
             completion(.failure(OwnerControlClientError.configurationUnavailable))

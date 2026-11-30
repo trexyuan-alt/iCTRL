@@ -46,6 +46,9 @@ class AppState: ObservableObject {
     init() {
         AuthManager.shared.delegate = self
         updateServerAddress()
+        RemotePairingEndpointOracle.setLifecyclePublicationHandler { publication in
+            OwnerControlClient.fromKeychain()?.publishRemotePairingLifecycle(publication)
+        }
 
         if autoStartServer {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
@@ -64,6 +67,9 @@ class AppState: ObservableObject {
         autoStartServer = true
         restartWorkItem?.cancel()
         restartWorkItem = nil
+        if appIsActive {
+            RemotePairingEndpointOracle.applicationBecameActive()
+        }
 
         guard !isServerRunning, !serverStartInFlight else { return }
 
@@ -150,6 +156,27 @@ class AppState: ObservableObject {
                     completion(result.0, result.1)
                 }
 
+            case "publisher_authority_proof":
+                guard let params,
+                      params.count == 3,
+                      let nonce = params["nonce"]?.stringValue,
+                      (16...256).contains(nonce.count),
+                      let expectedPublisher = params["expected_publisher"]?.stringValue,
+                      (8...128).contains(expectedPublisher.count),
+                      let generationInt = params["expected_generation"]?.intValue,
+                      generationInt > 0 else {
+                    completion(nil, .invalidParams)
+                    return
+                }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let proof = RemotePairingEndpointOracle.authorityProof(
+                        nonce: nonce,
+                        expectedPublisher: expectedPublisher,
+                        expectedGeneration: UInt64(generationInt)
+                    )
+                    completion(proof, nil)
+                }
+
             case "recovery_pairing_gate":
                 guard params == nil || params?.isEmpty == true else {
                     completion(nil, .invalidParams)
@@ -202,6 +229,7 @@ class AppState: ObservableObject {
                             .string("envelope_v1"),
                             .string("zero_xctest_companion"),
                             .string("get_current_remotepairing_endpoint"),
+                            .string("publisher_authority_proof"),
                             .string("local_oob_stop"),
                         ]),
                     ], nil)
@@ -232,6 +260,7 @@ class AppState: ObservableObject {
     func setApplicationActive(_ active: Bool) {
         appIsActive = active
         if active {
+            RemotePairingEndpointOracle.applicationBecameActive()
             // Foreground always performs one immediate authoritative refresh.
             // A short bounded fast window covers reconnect/recovery without
             // leaving the app on permanent 2-second polling.
@@ -242,6 +271,7 @@ class AppState: ObservableObject {
             reconcileCompanionService()
             refreshOwnerAuthorityStatus()
         } else {
+            RemotePairingEndpointOracle.applicationBecameInactive()
             restartWorkItem?.cancel()
             restartWorkItem = nil
             ownerAuthorityRefreshWorkItem?.cancel()
@@ -509,6 +539,7 @@ class AppState: ObservableObject {
 
     /// Local listener teardown only. This is NOT an authority revoke in V2.
     func stopServer() {
+        RemotePairingEndpointOracle.shutdownObserver()
         autoStartServer = false
         restartWorkItem?.cancel()
         restartWorkItem = nil
