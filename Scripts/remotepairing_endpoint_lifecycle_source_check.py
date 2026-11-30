@@ -18,7 +18,7 @@ checks = {
     )),
     "browse_remove_not_ignored": (
         "if flags & DNSServiceFlags(kDNSServiceFlagsAdd) != 0" in text
-        and "handleRemove(key)" in text
+        and "handleRemove(key, startupToken: startupToken)" in text
         and "DNS_SD_REMOVE" in text
     ),
     "resolve_uses_exact_interface": bool(re.search(

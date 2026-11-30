@@ -22,18 +22,40 @@ def require(label: str, condition: bool) -> None:
     print(f"PASS {label}")
 
 
-require("observer-health-enum", "enum RemotePairingObserverState" in oracle and "case healthy" in oracle and "case lost" in oracle)
+require("observer-state-machine", all(token in oracle for token in (
+    "case unestablished",
+    "case starting",
+    "case healthy",
+    "case lost",
+)))
 require("publisher-id-per-object", 'let publisherInstanceID = UUID().uuidString' in oracle)
+require("starting-before-dnssd", "observerState = .starting" in oracle and "startupToken = token" in oracle)
 require("healthy-only-after-browse-queue", "DNSServiceSetDispatchQueue" in oracle and "observerState = .healthy" in oracle)
+require("start-completion-current-epoch-fence", all(token in oracle for token in (
+    "let stillCurrent = RemotePairingEndpointOracle.isCurrentPublisher(self)",
+    "observerState == .starting",
+    "startupToken == token",
+)))
 require("lost-epoch-not-reused", "guard current.authorityLost else { return current }" in oracle and "RemotePairingPublisherState(lifecycleHandler: handler)" in oracle)
-require("browse-ref-part-of-health", "observerState == .lost || browseRef == nil" in oracle and "observerState == .healthy && browseRef != nil" in oracle)
+require("authority-lost-is-terminal-only", "return observerState == .lost" in oracle)
+require("starting-not-treated-as-lost", "case .unestablished, .starting:" in oracle and "return nil" in oracle)
 require("lost-cleans-resolve-refs", "pendingResolveRefs = Array(resolveRefs.values)" in oracle and "resolveRefs.removeAll()" in oracle)
+require("lost-clears-start-token", "startupToken = nil" in oracle)
 require("background-marks-lost", 'markLost(reason: "APPLICATION_INACTIVE")' in oracle and "RemotePairingEndpointOracle.applicationBecameInactive()" in app)
 require("explicit-shutdown-marks-lost", "shutdownObserver" in oracle and "RemotePairingEndpointOracle.shutdownObserver()" in app)
 require("fatal-browse-marks-lost", "publisher.handleObserverFatal(errorCode)" in oracle and "DNS_SD_BROWSE_RUNTIME_FAILED_" in oracle)
 require("remove-invalidates", '"DNS_SD_REMOVE"' in oracle and "publications.forEach { emit($0) }" in oracle)
 require("publisher-unavailable-publication", '"PUBLISHER_STATE"' in oracle and "publisherUnavailableLocked" in oracle)
 require("ambiguity-fails-proof", 'valid.count > 1' in oracle and 'generationState = "INVALID"' in oracle)
+require("callback-current-publisher-fence", "RemotePairingEndpointOracle.isCurrentPublisher(self)" in oracle and "acceptsCallback(startupToken:" in oracle)
+require("browse-callback-token-bound", "RemotePairingBrowseContext" in oracle and "startupToken: browseContext.startupToken" in oracle)
+require("resolve-callback-token-bound", "RemotePairingResolveContext" in oracle and "startupToken: resolveContext.startupToken" in oracle)
+require("browse-context-retained", "Unmanaged.passRetained(callbackContext).toOpaque()" in oracle)
+require("resolve-context-retained", "Unmanaged.passRetained(resolveContext).toOpaque()" in oracle)
+require("callback-context-not-unretained-owner", "passUnretained" not in oracle)
+require("callback-does-not-consume-retain-directly", "takeRetainedValue" not in oracle)
+require("browse-teardown-releases-context", "releaseBrowseContextLater(callbackContext)" in oracle)
+require("resolve-teardown-releases-context", "releaseResolveContextLater($0.context)" in oracle)
 
 proof_match = re.search(
     r"func authorityProof\(.*?return \[(.*?)\n\s*\]\n\s*\}",
