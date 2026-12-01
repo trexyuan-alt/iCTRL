@@ -1,0 +1,76 @@
+name: iPhone CT native compile only (temporary)
+
+on:
+  push:
+    branches:
+      - ci/iphone-ct-native-build-553d970
+
+permissions:
+  contents: read
+
+jobs:
+  native-compile:
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - name: Checkout exact accepted Companion source
+        uses: actions/checkout@v4
+        with:
+          ref: 553d970e9af665a2109c6f640c550783634366ad
+
+      - name: Verify exact accepted source
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXPECTED=553d970e9af665a2109c6f640c550783634366ad
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          test -z "$(git status --porcelain)"
+
+      - name: Select Xcode 16.4
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '16.4'
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Prepare native dependency and Xcode project
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXPECTED=553d970e9af665a2109c6f640c550783634366ad
+          bash Scripts/fetch-idevice.sh
+          xcodegen generate --quiet
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          git diff --exit-code
+          git diff --cached --exit-code
+
+      - name: Compile and link accepted Companion target only
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXPECTED=553d970e9af665a2109c6f640c550783634366ad
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          git diff --exit-code
+          git diff --cached --exit-code
+
+          BUNDLE_PREFIX="$(sed -nE 's/^ICTRL_BUNDLE_PREFIX[[:space:]]*=[[:space:]]*([^[:space:]]+).*/\1/p' Config/Signing.xcconfig)"
+          OUT="$RUNNER_TEMP/iphone-ct-native-compile-only"
+          mkdir -p "$OUT"
+
+          xcodebuild build \
+            -project iCTRL.xcodeproj \
+            -target iCTRL \
+            -configuration Debug \
+            -sdk iphoneos \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY= \
+            DEVELOPMENT_TEAM= \
+            ICTRL_BUNDLE_PREFIX="$BUNDLE_PREFIX" \
+            ARCHS=arm64 \
+            CONFIGURATION_BUILD_DIR="$OUT/Debug-iphoneos" \
+            SYMROOT="$OUT" \
+            OBJROOT="$OUT/obj"
+
+          test -d "$OUT/Debug-iphoneos/iCTRL.app"
