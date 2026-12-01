@@ -1,0 +1,166 @@
+name: iPhone CT unsigned IPA (temporary)
+
+on:
+  push:
+    branches:
+      - ci/iphone-ct-unsigned-ipa-553d970
+
+permissions:
+  contents: read
+
+jobs:
+  unsigned-ipa:
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - name: Checkout exact accepted Companion source
+        uses: actions/checkout@v4
+        with:
+          ref: 553d970e9af665a2109c6f640c550783634366ad
+
+      - name: Verify exact accepted source
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXPECTED=553d970e9af665a2109c6f640c550783634366ad
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          test -z "$(git status --porcelain)"
+
+      - name: Select Xcode 16.4
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '16.4'
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Prepare native dependency and Xcode project
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXPECTED=553d970e9af665a2109c6f640c550783634366ad
+          bash Scripts/fetch-idevice.sh
+          xcodegen generate --quiet
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          git diff --exit-code
+          git diff --cached --exit-code
+
+      - name: Compile and link exact accepted iCTRL app unsigned
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXPECTED=553d970e9af665a2109c6f640c550783634366ad
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          git diff --exit-code
+          git diff --cached --exit-code
+
+          BUNDLE_PREFIX="$(sed -nE 's/^ICTRL_BUNDLE_PREFIX[[:space:]]*=[[:space:]]*([^[:space:]]+).*/\1/p' Config/Signing.xcconfig)"
+          OUT="$RUNNER_TEMP/iphone-ct-unsigned-ipa-build"
+          mkdir -p "$OUT"
+
+          xcodebuild build \
+            -project iCTRL.xcodeproj \
+            -target iCTRL \
+            -configuration Debug \
+            -sdk iphoneos \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY= \
+            DEVELOPMENT_TEAM= \
+            ICTRL_BUNDLE_PREFIX="$BUNDLE_PREFIX" \
+            ARCHS=arm64 \
+            CONFIGURATION_BUILD_DIR="$OUT/Debug-iphoneos" \
+            SYMROOT="$OUT" \
+            OBJROOT="$OUT/obj"
+
+          APP="$OUT/Debug-iphoneos/iCTRL.app"
+          test -d "$APP"
+          test -f "$APP/Info.plist"
+          test -f "$APP/iCTRL"
+
+          plist_value() {
+            local key="$1"
+            local value
+            if value=$(/usr/libexec/PlistBuddy -c "Print :$key" "$APP/Info.plist" 2>/dev/null); then
+              printf '%s' "$value"
+            else
+              printf '<absent>'
+            fi
+          }
+
+          BUILT_ID="$(plist_value CFBundleIdentifier)"
+          BUILT_DISPLAY_NAME="$(plist_value CFBundleDisplayName)"
+          BUILT_SHORT_VERSION="$(plist_value CFBundleShortVersionString)"
+          BUILT_VERSION="$(plist_value CFBundleVersion)"
+          BUILT_MIN_OS="$(plist_value MinimumOSVersion)"
+          EXPECTED_ID="$BUNDLE_PREFIX.ictrl"
+
+          echo "BUILT_CF_BUNDLE_IDENTIFIER=$BUILT_ID"
+          echo "BUILT_CF_BUNDLE_DISPLAY_NAME=$BUILT_DISPLAY_NAME"
+          echo "BUILT_CF_BUNDLE_SHORT_VERSION=$BUILT_SHORT_VERSION"
+          echo "BUILT_CF_BUNDLE_VERSION=$BUILT_VERSION"
+          echo "BUILT_MINIMUM_OS_VERSION=$BUILT_MIN_OS"
+          echo "PROJECT_EXPECTED_BUNDLE_IDENTIFIER=$EXPECTED_ID"
+
+          test "$BUILT_ID" = "$EXPECTED_ID"
+
+          if [ -e "$APP/_CodeSignature" ]; then
+            echo "Unexpected _CodeSignature present"
+            exit 1
+          fi
+          if [ -e "$APP/embedded.mobileprovision" ]; then
+            echo "Unexpected embedded.mobileprovision present"
+            exit 1
+          fi
+
+          echo "APP_SIGNED_BY_THIS_CI=NO"
+          echo "CODE_SIGNATURE_PRESENT=NO"
+          echo "PROVISIONING_PROFILE_PRESENT=NO"
+
+      - name: Package exact unsigned app as IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/iphone-ct-unsigned-ipa-build"
+          APP="$OUT/Debug-iphoneos/iCTRL.app"
+          PACKAGE_DIR="$RUNNER_TEMP/iphone-ct-unsigned-package"
+          IPA="$RUNNER_TEMP/iCTRL-553d970-unsigned.ipa"
+
+          test -d "$APP"
+          test ! -e "$APP/_CodeSignature"
+          test ! -e "$APP/embedded.mobileprovision"
+
+          rm -rf "$PACKAGE_DIR"
+          rm -f "$IPA"
+          mkdir -p "$PACKAGE_DIR/Payload"
+          cp -R "$APP" "$PACKAGE_DIR/Payload/iCTRL.app"
+
+          test ! -e "$PACKAGE_DIR/Payload/iCTRL.app/_CodeSignature"
+          test ! -e "$PACKAGE_DIR/Payload/iCTRL.app/embedded.mobileprovision"
+
+          cd "$PACKAGE_DIR"
+          /usr/bin/zip -qry "$IPA" Payload
+
+          /usr/bin/unzip -Z1 "$IPA" | tee "$RUNNER_TEMP/ipa-contents.txt"
+          grep -Fxq 'Payload/iCTRL.app/' "$RUNNER_TEMP/ipa-contents.txt"
+          grep -Fxq 'Payload/iCTRL.app/Info.plist' "$RUNNER_TEMP/ipa-contents.txt"
+          grep -Fxq 'Payload/iCTRL.app/iCTRL' "$RUNNER_TEMP/ipa-contents.txt"
+          test "$(cut -d/ -f1 "$RUNNER_TEMP/ipa-contents.txt" | sort -u)" = "Payload"
+          ! grep -Eq '(^|/)_CodeSignature(/|$)|(^|/)embedded\.mobileprovision$' "$RUNNER_TEMP/ipa-contents.txt"
+          ! grep -Eq 'iCTRLUITests-Runner|\.xctest(/|$)|XCTest\.framework' "$RUNNER_TEMP/ipa-contents.txt"
+
+          IPA_SIZE_BYTES="$(stat -f%z "$IPA")"
+          echo "UNSIGNED_IPA_CREATED=YES"
+          echo "IPA_FILENAME=$(basename "$IPA")"
+          echo "IPA_SIZE_BYTES=$IPA_SIZE_BYTES"
+          echo "IPA_STRUCTURE_VALID=YES"
+          echo "APP_SIGNED_BY_THIS_CI=NO"
+          echo "PROVISIONING_PROFILE_ADDED_BY_THIS_CI=NO"
+
+      - name: Upload exactly one unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: iCTRL-553d970-unsigned
+          path: ${{ runner.temp }}/iCTRL-553d970-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
