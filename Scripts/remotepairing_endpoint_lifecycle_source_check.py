@@ -16,6 +16,23 @@ checks = {
         "let regtype: String",
         "let domain: String",
     )),
+    "logical_service_key_interface_free": (
+        "private struct RemotePairingLogicalServiceKey: Hashable" in text
+        and "private func logicalEvaluationLocked()" in text
+        and "RemotePairingLogicalServiceKey(" in text
+    ),
+    "resolved_material_consistency_guard": all(token in text for token in (
+        "private struct RemotePairingResolvedMaterial: Equatable",
+        "record.identifier != identifier",
+        "record.authTag != authTag",
+        "record.port != port",
+        "record.wireProtocolVersion != wireProtocolVersion",
+    )),
+    "canonical_promotion_fresh_generation": (
+        "private func promoteAfterCanonicalLossLocked(now: Date)" in text
+        and '"CANONICAL_MEMBER_PROMOTED"' in text
+        and "allocateGenerationLocked(" in text
+    ),
     "browse_remove_not_ignored": (
         "if flags & DNSServiceFlags(kDNSServiceFlagsAdd) != 0" in text
         and "handleRemove(key, startupToken: startupToken)" in text
@@ -37,9 +54,11 @@ checks = {
         and "case invalid" in text
         and '"state": .string(record.state == .valid ? "VALID" : "INVALID")' in text
     ),
-    "cache_is_generation_reference": (
+    "cache_is_canonical_generation_reference": (
         "private var cachedGeneration: UInt64?" in text
-        and "if cachedGeneration == generation { cachedGeneration = nil }" in text
+        and "let wasCanonical = cachedGeneration == generation" in text
+        and "if wasCanonical { cachedGeneration = nil }" in text
+        and "cachedCanonicalObservationLocked(in: evaluation)" in text
     ),
     "material_change_rolls_generation": (
         'record.invalidationReason = "MATERIAL_CHANGE"' in text
@@ -82,6 +101,7 @@ checks = {
         text,
         re.S,
     )),
+    "no_interface_name_heuristic": "interface_name" not in text,
 }
 
 failed = [name for name, ok in checks.items() if not ok]

@@ -46,7 +46,17 @@ require("explicit-shutdown-marks-lost", "shutdownObserver" in oracle and "Remote
 require("fatal-browse-marks-lost", "publisher.handleObserverFatal(errorCode)" in oracle and "DNS_SD_BROWSE_RUNTIME_FAILED_" in oracle)
 require("remove-invalidates", '"DNS_SD_REMOVE"' in oracle and "publications.forEach { emit($0) }" in oracle)
 require("publisher-unavailable-publication", '"PUBLISHER_STATE"' in oracle and "publisherUnavailableLocked" in oracle)
-require("ambiguity-fails-proof", 'valid.count > 1' in oracle and 'generationState = "INVALID"' in oracle)
+require(
+    "ambiguity-fails-proof",
+    "logicalEvaluationLocked()" in oracle
+    and "evaluation.ambiguous" in oracle
+    and 'generationState = "INVALID"' in oracle,
+)
+require(
+    "proof-uses-canonical-logical-generation",
+    "cachedCanonicalObservationLocked(in: evaluation)" in oracle
+    and "currentGeneration = canonical.generation" in oracle,
+)
 require("callback-current-publisher-fence", "RemotePairingEndpointOracle.isCurrentPublisher(self)" in oracle and "acceptsCallback(startupToken:" in oracle)
 require("browse-callback-token-bound", "RemotePairingBrowseContext" in oracle and "startupToken: browseContext.startupToken" in oracle)
 require("resolve-callback-token-bound", "RemotePairingResolveContext" in oracle and "startupToken: resolveContext.startupToken" in oracle)

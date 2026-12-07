@@ -8,6 +8,12 @@ private struct RemotePairingServiceKey: Hashable {
     let domain: String
 }
 
+private struct RemotePairingLogicalServiceKey: Hashable {
+    let serviceName: String
+    let regtype: String
+    let domain: String
+}
+
 private enum RemotePairingGenerationState {
     case resolving
     case valid
@@ -36,6 +42,27 @@ private struct RemotePairingGeneration {
     var state: RemotePairingGenerationState
     var invalidatedAt: Date?
     var invalidationReason: String?
+}
+
+private struct RemotePairingResolvedMaterial: Equatable {
+    let identifier: String
+    let authTag: String
+    let port: Int
+    let wireProtocolVersion: String?
+}
+
+private struct RemotePairingValidObservation {
+    let key: RemotePairingServiceKey
+    let generation: UInt64
+    let record: RemotePairingGeneration
+    let logicalKey: RemotePairingLogicalServiceKey
+    let material: RemotePairingResolvedMaterial?
+}
+
+private struct RemotePairingLogicalEvaluation {
+    let observations: [RemotePairingValidObservation]
+    let logicalServiceCount: Int
+    let ambiguous: Bool
 }
 
 private let remotePairingMultipleDiagnosticLimit = 16
@@ -327,6 +354,183 @@ fileprivate final class RemotePairingPublisherState {
         return generation
     }
 
+    private func logicalKey(for key: RemotePairingServiceKey) -> RemotePairingLogicalServiceKey {
+        RemotePairingLogicalServiceKey(
+            serviceName: key.serviceName,
+            regtype: key.regtype,
+            domain: key.domain
+        )
+    }
+
+    private func resolvedMaterial(
+        for record: RemotePairingGeneration
+    ) -> RemotePairingResolvedMaterial? {
+        guard let identifier = record.identifier,
+              let authTag = record.authTag,
+              let port = record.port else {
+            return nil
+        }
+        return RemotePairingResolvedMaterial(
+            identifier: identifier,
+            authTag: authTag,
+            port: port,
+            wireProtocolVersion: record.wireProtocolVersion
+        )
+    }
+
+    private func logicalEvaluationLocked() -> RemotePairingLogicalEvaluation {
+        var observations: [RemotePairingValidObservation] = []
+        for pair in active {
+            guard let record = generations[pair.value], record.state == .valid else { continue }
+            observations.append(RemotePairingValidObservation(
+                key: pair.key,
+                generation: pair.value,
+                record: record,
+                logicalKey: logicalKey(for: pair.key),
+                material: resolvedMaterial(for: record)
+            ))
+        }
+        observations.sort {
+            if $0.generation != $1.generation { return $0.generation < $1.generation }
+            if $0.key.interfaceIndex != $1.key.interfaceIndex {
+                return $0.key.interfaceIndex < $1.key.interfaceIndex
+            }
+            if $0.key.serviceName != $1.key.serviceName {
+                return $0.key.serviceName < $1.key.serviceName
+            }
+            if $0.key.regtype != $1.key.regtype { return $0.key.regtype < $1.key.regtype }
+            return $0.key.domain < $1.key.domain
+        }
+
+        var groups: [RemotePairingLogicalServiceKey: [RemotePairingValidObservation]] = [:]
+        for observation in observations {
+            groups[observation.logicalKey, default: []].append(observation)
+        }
+
+        var ambiguous = groups.count > 1
+        for members in groups.values where members.count > 1 {
+            guard let first = members.first,
+                  let firstMaterial = first.material else {
+                ambiguous = true
+                continue
+            }
+            if members.dropFirst().contains(where: { $0.material != firstMaterial }) {
+                ambiguous = true
+            }
+        }
+        return RemotePairingLogicalEvaluation(
+            observations: observations,
+            logicalServiceCount: groups.count,
+            ambiguous: ambiguous
+        )
+    }
+
+    private func cachedCanonicalObservationLocked(
+        in evaluation: RemotePairingLogicalEvaluation
+    ) -> RemotePairingValidObservation? {
+        guard !evaluation.ambiguous, evaluation.logicalServiceCount == 1,
+              let cachedGeneration else {
+            return nil
+        }
+        return evaluation.observations.first { $0.generation == cachedGeneration }
+    }
+
+    private func enterAmbiguityLocked(
+        now: Date
+    ) -> (record: RemotePairingGeneration, created: Bool) {
+        let validInventory = validDiagnosticInventoryLocked()
+        wasAmbiguous = true
+        cachedGeneration = nil
+        if let generation = ambiguityGeneration,
+           let record = generations[generation] {
+            ensureMultipleServicesDiagnosticLocked(
+                entries: validInventory.captured,
+                totalValidCount: validInventory.totalCount,
+                ambiguityGeneration: generation,
+                capturedAt: now
+            )
+            return (record, false)
+        }
+
+        let generation = allocateGenerationLocked(
+            key: nil, discoveredAt: now, source: "PUBLISHER_STATE", state: .invalid
+        )
+        var record = generations[generation]!
+        record.invalidatedAt = now
+        record.invalidationReason = "MULTIPLE_CURRENT_SERVICES"
+        generations[generation] = record
+        ambiguityGeneration = generation
+        captureMultipleServicesDiagnosticLocked(
+            entries: validInventory.captured,
+            totalValidCount: validInventory.totalCount,
+            ambiguityGeneration: generation,
+            capturedAt: now
+        )
+        return (record, true)
+    }
+
+    private func promoteObservationLocked(
+        _ observation: RemotePairingValidObservation,
+        now: Date,
+        invalidationReason: String
+    ) -> RemotePairingGeneration? {
+        guard active[observation.key] == observation.generation,
+              var oldRecord = generations[observation.generation],
+              oldRecord.state == .valid else {
+            return nil
+        }
+        oldRecord.state = .invalid
+        oldRecord.invalidatedAt = now
+        oldRecord.invalidationReason = invalidationReason
+        generations[observation.generation] = oldRecord
+
+        let replacementGeneration = allocateGenerationLocked(
+            key: observation.key, discoveredAt: now, source: "NEW_RESOLVE", state: .valid
+        )
+        var replacement = generations[replacementGeneration]!
+        replacement.resolvedAt = now
+        replacement.identifier = observation.record.identifier
+        replacement.authTag = observation.record.authTag
+        replacement.port = observation.record.port
+        replacement.wireProtocolVersion = observation.record.wireProtocolVersion
+        generations[replacementGeneration] = replacement
+        active[observation.key] = replacementGeneration
+        cachedGeneration = replacementGeneration
+        return replacement
+    }
+
+    private func exitAmbiguityLocked(now: Date) -> [[String: JSONValue]] {
+        let evaluation = logicalEvaluationLocked()
+        guard !evaluation.ambiguous,
+              evaluation.logicalServiceCount == 1,
+              let selected = evaluation.observations.first,
+              let replacement = promoteObservationLocked(
+                selected,
+                now: now,
+                invalidationReason: "AMBIGUITY_EPOCH_ENDED"
+              ) else {
+            return []
+        }
+        wasAmbiguous = false
+        ambiguityGeneration = nil
+        return [publicationLocked(replacement)]
+    }
+
+    private func promoteAfterCanonicalLossLocked(now: Date) -> [String: JSONValue]? {
+        let evaluation = logicalEvaluationLocked()
+        guard !evaluation.ambiguous,
+              evaluation.logicalServiceCount == 1,
+              let selected = evaluation.observations.first,
+              let replacement = promoteObservationLocked(
+                selected,
+                now: now,
+                invalidationReason: "CANONICAL_MEMBER_PROMOTED"
+              ) else {
+            return nil
+        }
+        return publicationLocked(replacement)
+    }
+
     private func acceptsCallback(startupToken token: UUID) -> Bool {
         guard RemotePairingEndpointOracle.isCurrentPublisher(self) else { return false }
         lock.lock()
@@ -494,6 +698,7 @@ fileprivate final class RemotePairingPublisherState {
             )
         }
 
+        let wasCanonical = cachedGeneration == generation
         if record.state == .valid {
             let materialChanged =
                 record.identifier != identifier ||
@@ -509,8 +714,7 @@ fileprivate final class RemotePairingPublisherState {
             record.invalidatedAt = now
             record.invalidationReason = "MATERIAL_CHANGE"
             generations[generation] = record
-            if cachedGeneration == generation { cachedGeneration = nil }
-            publications.append(publicationLocked(record))
+            if wasCanonical { cachedGeneration = nil }
 
             let replacement = allocateGenerationLocked(
                 key: key, discoveredAt: now, source: "NEW_RESOLVE", state: .valid
@@ -523,28 +727,22 @@ fileprivate final class RemotePairingPublisherState {
             next.port = port
             next.wireProtocolVersion = wireProtocolVersion
             generations[replacement] = next
-            cachedGeneration = replacement
-            let validInventory = validDiagnosticInventoryLocked()
-            if validInventory.totalCount > 1 {
-                wasAmbiguous = true
-                let ambiguity = allocateGenerationLocked(
-                    key: nil, discoveredAt: now, source: "PUBLISHER_STATE", state: .invalid
-                )
-                var ambiguityRecord = generations[ambiguity]!
-                ambiguityRecord.invalidatedAt = now
-                ambiguityRecord.invalidationReason = "MULTIPLE_CURRENT_SERVICES"
-                generations[ambiguity] = ambiguityRecord
-                ambiguityGeneration = ambiguity
-                cachedGeneration = nil
-                captureMultipleServicesDiagnosticLocked(
-                    entries: validInventory.captured,
-                    totalValidCount: validInventory.totalCount,
-                    ambiguityGeneration: ambiguity,
-                    capturedAt: now
-                )
-                publications.append(publicationLocked(ambiguityRecord))
-            } else {
+            let evaluation = logicalEvaluationLocked()
+            if evaluation.ambiguous {
+                let ambiguity = enterAmbiguityLocked(now: now)
+                if ambiguity.created {
+                    publications.append(publicationLocked(ambiguity.record))
+                }
+            } else if wasAmbiguous {
+                publications.append(contentsOf: exitAmbiguityLocked(now: now))
+            } else if wasCanonical {
+                cachedGeneration = replacement
+                publications.append(publicationLocked(record))
                 publications.append(publicationLocked(next))
+            } else if cachedCanonicalObservationLocked(in: evaluation) == nil,
+                      let selected = evaluation.observations.first {
+                cachedGeneration = selected.generation
+                publications.append(publicationLocked(selected.record))
             }
             lock.unlock()
             publications.forEach { emit($0) }
@@ -558,28 +756,18 @@ fileprivate final class RemotePairingPublisherState {
         record.port = port
         record.wireProtocolVersion = wireProtocolVersion
         generations[generation] = record
-        cachedGeneration = generation
-        let validInventory = validDiagnosticInventoryLocked()
-        if validInventory.totalCount > 1 {
-            wasAmbiguous = true
-            let ambiguity = allocateGenerationLocked(
-                key: nil, discoveredAt: now, source: "PUBLISHER_STATE", state: .invalid
-            )
-            var ambiguityRecord = generations[ambiguity]!
-            ambiguityRecord.invalidatedAt = now
-            ambiguityRecord.invalidationReason = "MULTIPLE_CURRENT_SERVICES"
-            generations[ambiguity] = ambiguityRecord
-            ambiguityGeneration = ambiguity
-            cachedGeneration = nil
-            captureMultipleServicesDiagnosticLocked(
-                entries: validInventory.captured,
-                totalValidCount: validInventory.totalCount,
-                ambiguityGeneration: ambiguity,
-                capturedAt: now
-            )
-            publications.append(publicationLocked(ambiguityRecord))
-        } else {
-            publications.append(publicationLocked(record))
+        let evaluation = logicalEvaluationLocked()
+        if evaluation.ambiguous {
+            let ambiguity = enterAmbiguityLocked(now: now)
+            if ambiguity.created {
+                publications.append(publicationLocked(ambiguity.record))
+            }
+        } else if wasAmbiguous {
+            publications.append(contentsOf: exitAmbiguityLocked(now: now))
+        } else if cachedCanonicalObservationLocked(in: evaluation) == nil,
+                  let selected = evaluation.observations.first {
+            cachedGeneration = selected.generation
+            publications.append(publicationLocked(selected.record))
         }
         lock.unlock()
         publications.forEach { emit($0) }
@@ -592,6 +780,8 @@ fileprivate final class RemotePairingPublisherState {
         reason: String
     ) {
         guard acceptsCallback(startupToken: startupToken) else { return }
+        let now = Date()
+        var publications: [[String: JSONValue]] = []
         lock.lock()
         guard self.startupToken == startupToken,
               active[key] == generation,
@@ -599,16 +789,38 @@ fileprivate final class RemotePairingPublisherState {
             lock.unlock()
             return
         }
+        let wasCanonical = cachedGeneration == generation
         record.state = .invalid
-        record.invalidatedAt = Date()
+        record.invalidatedAt = now
         record.invalidationReason = reason
         generations[generation] = record
         active.removeValue(forKey: key)
-        if cachedGeneration == generation { cachedGeneration = nil }
-        let hasOtherValid = active.values.contains { generations[$0]?.state == .valid }
-        let publication = hasOtherValid ? nil : publicationLocked(record)
+        if wasCanonical { cachedGeneration = nil }
+
+        let evaluation = logicalEvaluationLocked()
+        if evaluation.ambiguous {
+            let ambiguity = enterAmbiguityLocked(now: now)
+            if ambiguity.created {
+                publications.append(publicationLocked(ambiguity.record))
+            }
+        } else if wasAmbiguous && !evaluation.observations.isEmpty {
+            publications.append(contentsOf: exitAmbiguityLocked(now: now))
+        } else if evaluation.observations.isEmpty {
+            wasAmbiguous = false
+            ambiguityGeneration = nil
+            cachedGeneration = nil
+            publications.append(publicationLocked(record))
+        } else if wasCanonical {
+            publications.append(publicationLocked(record))
+            if let promoted = promoteAfterCanonicalLossLocked(now: now) {
+                publications.append(promoted)
+            }
+        } else if cachedCanonicalObservationLocked(in: evaluation) == nil,
+                  let selected = evaluation.observations.first {
+            cachedGeneration = selected.generation
+        }
         lock.unlock()
-        emit(publication)
+        publications.forEach { emit($0) }
     }
 
     private func handleRemove(_ key: RemotePairingServiceKey, startupToken: UUID) {
@@ -622,44 +834,34 @@ fileprivate final class RemotePairingPublisherState {
             lock.unlock()
             return
         }
+        let wasCanonical = cachedGeneration == generation
         record.state = .invalid
         record.invalidatedAt = now
         record.invalidationReason = "DNS_SD_REMOVE"
         generations[generation] = record
-        if cachedGeneration == generation { cachedGeneration = nil }
-        publications.append(publicationLocked(record))
+        if wasCanonical { cachedGeneration = nil }
 
-        let remainingValid = active.compactMap { pair -> (RemotePairingServiceKey, UInt64, RemotePairingGeneration)? in
-            guard let candidate = generations[pair.value], candidate.state == .valid else { return nil }
-            return (pair.key, pair.value, candidate)
-        }
-        if wasAmbiguous && remainingValid.count == 1 {
-            let (remainingKey, oldGeneration, oldRecord) = remainingValid[0]
-            var invalidOld = oldRecord
-            invalidOld.state = .invalid
-            invalidOld.invalidatedAt = now
-            invalidOld.invalidationReason = "AMBIGUITY_EPOCH_ENDED"
-            generations[oldGeneration] = invalidOld
-            publications.append(publicationLocked(invalidOld))
-
-            let replacement = allocateGenerationLocked(
-                key: remainingKey, discoveredAt: now, source: "NEW_RESOLVE", state: .valid
-            )
-            var next = generations[replacement]!
-            next.resolvedAt = now
-            next.identifier = oldRecord.identifier
-            next.authTag = oldRecord.authTag
-            next.port = oldRecord.port
-            next.wireProtocolVersion = oldRecord.wireProtocolVersion
-            generations[replacement] = next
-            active[remainingKey] = replacement
-            cachedGeneration = replacement
-            publications.append(publicationLocked(next))
+        let evaluation = logicalEvaluationLocked()
+        if evaluation.ambiguous {
+            let ambiguity = enterAmbiguityLocked(now: now)
+            if ambiguity.created {
+                publications.append(publicationLocked(ambiguity.record))
+            }
+        } else if wasAmbiguous && !evaluation.observations.isEmpty {
+            publications.append(contentsOf: exitAmbiguityLocked(now: now))
+        } else if evaluation.observations.isEmpty {
             wasAmbiguous = false
             ambiguityGeneration = nil
-        } else if remainingValid.isEmpty {
-            wasAmbiguous = false
-            ambiguityGeneration = nil
+            cachedGeneration = nil
+            publications.append(publicationLocked(record))
+        } else if wasCanonical {
+            publications.append(publicationLocked(record))
+            if let promoted = promoteAfterCanonicalLossLocked(now: now) {
+                publications.append(promoted)
+            }
+        } else if cachedCanonicalObservationLocked(in: evaluation) == nil,
+                  let selected = evaluation.observations.first {
+            cachedGeneration = selected.generation
         }
         lock.unlock()
         publications.forEach { emit($0) }
@@ -816,54 +1018,21 @@ fileprivate final class RemotePairingPublisherState {
             return publisherUnavailableLocked(reason: error)
         }
 
-        if let cached = cachedGeneration,
-           let record = generations[cached],
-           record.state == .valid,
-           active.values.contains(cached) {
-            let validCount = active.values.filter {
-                generations[$0]?.state == .valid
-            }.count
-            if validCount == 1 {
-                return publicationLocked(record)
-            }
+        let evaluation = logicalEvaluationLocked()
+        if evaluation.ambiguous {
+            return publicationLocked(enterAmbiguityLocked(now: Date()).record)
         }
-
-        let validInventory = validDiagnosticInventoryLocked()
-        if validInventory.totalCount == 1,
-           let generation = validInventory.captured.first?.generation,
-           let record = generations[generation] {
-            cachedGeneration = record.generation
-            return publicationLocked(record)
-        }
-        if validInventory.totalCount > 1 {
-            wasAmbiguous = true
-            if let generation = ambiguityGeneration,
-               let record = generations[generation] {
-                ensureMultipleServicesDiagnosticLocked(
-                    entries: validInventory.captured,
-                    totalValidCount: validInventory.totalCount,
-                    ambiguityGeneration: generation,
-                    capturedAt: Date()
-                )
-                return publicationLocked(record)
+        if evaluation.logicalServiceCount == 1 {
+            if wasAmbiguous {
+                return exitAmbiguityLocked(now: Date()).last
             }
-            let now = Date()
-            let generation = allocateGenerationLocked(
-                key: nil, discoveredAt: now, source: "PUBLISHER_STATE", state: .invalid
-            )
-            var record = generations[generation]!
-            record.invalidatedAt = now
-            record.invalidationReason = "MULTIPLE_CURRENT_SERVICES"
-            generations[generation] = record
-            ambiguityGeneration = generation
-            cachedGeneration = nil
-            captureMultipleServicesDiagnosticLocked(
-                entries: validInventory.captured,
-                totalValidCount: validInventory.totalCount,
-                ambiguityGeneration: generation,
-                capturedAt: now
-            )
-            return publicationLocked(record)
+            if let canonical = cachedCanonicalObservationLocked(in: evaluation) {
+                return publicationLocked(canonical.record)
+            }
+            if let selected = evaluation.observations.first {
+                cachedGeneration = selected.generation
+                return publicationLocked(selected.record)
+            }
         }
 
         let resolving = active.values.contains {
@@ -893,15 +1062,16 @@ fileprivate final class RemotePairingPublisherState {
             var currentGeneration: UInt64 = 0
             var generationState = "INVALID"
             if observerHealthy {
-                let valid = active.values.compactMap { generation -> UInt64? in
-                    guard generations[generation]?.state == .valid else { return nil }
-                    return generation
-                }
-                if valid.count == 1, let only = valid.first {
-                    currentGeneration = only
+                let evaluation = logicalEvaluationLocked()
+                if !evaluation.ambiguous,
+                   evaluation.logicalServiceCount == 1,
+                   let canonical = cachedCanonicalObservationLocked(in: evaluation) {
+                    currentGeneration = canonical.generation
                     generationState = "VALID"
-                } else if valid.count > 1 {
-                    currentGeneration = valid.max() ?? 0
+                } else if evaluation.ambiguous {
+                    currentGeneration = ambiguityGeneration
+                        ?? evaluation.observations.map(\.generation).max()
+                        ?? 0
                     generationState = "INVALID"
                 } else if let record = generations[expectedGeneration] {
                     currentGeneration = expectedGeneration

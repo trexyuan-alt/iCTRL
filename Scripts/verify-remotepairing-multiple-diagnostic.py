@@ -157,7 +157,7 @@ class OracleModel:
             record.port = port
             record.identifier = identifier
         total_valid_count, captured = self.diagnostic_inventory()
-        if total_valid_count > 1:
+        if self.logical_ambiguous():
             self.next_generation += 1
             ambiguity_generation = self.next_generation
             snapshot = {
@@ -222,6 +222,22 @@ class OracleModel:
     def diagnostic_inventory(self) -> tuple:
         rows = self.valid_entries()
         return len(rows), tuple(rows[:LIMIT])
+
+    def logical_ambiguous(self) -> bool:
+        groups = {}
+        for key, generation in self.active.items():
+            record = self.generations[generation]
+            if record.state != "VALID":
+                continue
+            groups.setdefault((key.service_name, key.regtype, key.domain), []).append(record)
+        if len(groups) > 1:
+            return True
+        for members in groups.values():
+            if len(members) > 1:
+                first = (members[0].identifier, members[0].port)
+                if any((record.identifier, record.port) != first for record in members[1:]):
+                    return True
+        return False
 
 
 def key(i: int, name: str = "service") -> Key:
@@ -293,12 +309,22 @@ require(
     and m.provenance[k].last_resolve_success_at == 23,
 )
 
-# 3. Same Bonjour identity on different interfaces is two keys.
+# 3. Same Bonjour identity on different interfaces remains two raw observations
+# but no ambiguity snapshot is captured while resolved material is consistent.
 m = OracleModel()
 k1, k2 = key(4, "same"), key(7, "same")
 m.resolve(k1, m.add(k1, 30), 31)
 s = m.resolve(k2, m.add(k2, 32), 33)
-require("cross-interface-two-entries", s is not None and s["total_valid_count"] == 2)
+require("cross-interface-two-raw-entries", len(m.valid_entries()) == 2)
+require("cross-interface-consistent-no-ambiguity", s is None and m.latest_snapshot is None)
+
+# Conflicting resolved material under the same logical identity still captures
+# both raw interface observations for forensic evidence.
+m = OracleModel()
+k1, k2 = key(4, "same"), key(7, "same")
+m.resolve(k1, m.add(k1, 34), 35, identifier="same-id")
+s = m.resolve(k2, m.add(k2, 36), 37, identifier="other-id")
+require("cross-interface-conflict-captured", s is not None and s["total_valid_count"] == 2)
 
 # 4/5. RESOLVING and INVALID entries are excluded.
 m = OracleModel()
