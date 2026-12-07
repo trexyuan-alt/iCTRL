@@ -143,8 +143,10 @@ jobs:
           test "$BUILD_NUMBER" = "2"
           test "$EXECUTABLE" = "iCTRL"
 
-          strings "$APP/iCTRL" | grep -Fq 'get_remotepairing_multiple_services_diagnostic'
+          strings "$APP/iCTRL" > "$RUNNER_TEMP/ictrl-binary-strings.txt"
+          grep -F 'get_remotepairing_multiple_services_diagnostic' "$RUNNER_TEMP/ictrl-binary-strings.txt" >/dev/null
           echo "DIAGNOSTIC_RPC_STRING_PRESENT=YES"
+          echo "DIAGNOSTIC_PRESENCE_CHECK=PASS"
 
           if /usr/bin/codesign -d --entitlements :- "$APP" >"$RUNNER_TEMP/effective-entitlements.plist" 2>"$RUNNER_TEMP/codesign-entitlements.stderr"; then
             echo "UNEXPECTED_CODESIGN_ENTITLEMENTS_AVAILABLE=YES"
@@ -199,7 +201,8 @@ jobs:
           ORIGINAL_BIN_SHA="$(shasum -a 256 "$APP/iCTRL" | awk '{print $1}')"
           PACKAGED_BIN_SHA="$(shasum -a 256 "$VAPP/iCTRL" | awk '{print $1}')"
           test "$ORIGINAL_BIN_SHA" = "$PACKAGED_BIN_SHA"
-          strings "$VAPP/iCTRL" | grep -Fq 'get_remotepairing_multiple_services_diagnostic'
+          strings "$VAPP/iCTRL" > "$RUNNER_TEMP/ictrl-packaged-binary-strings.txt"
+          grep -F 'get_remotepairing_multiple_services_diagnostic' "$RUNNER_TEMP/ictrl-packaged-binary-strings.txt" >/dev/null
 
           IPA_SHA256="$(shasum -a 256 "$IPA" | awk '{print $1}')"
           IPA_SIZE_BYTES="$(stat -f%z "$IPA")"
