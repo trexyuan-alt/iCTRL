@@ -1,0 +1,235 @@
+name: Temp native build a1f6a25 build3
+
+on:
+  push:
+    branches:
+      - diag/ictrl-a1f6a25-build3
+
+permissions:
+  contents: read
+
+jobs:
+  native-build3:
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - name: Checkout exact reviewed repair source
+        uses: actions/checkout@v4
+        with:
+          ref: a1f6a254cf6ac24de4a8005ba469404024dc4c40
+          fetch-depth: 0
+
+      - name: Verify exact source and immutable metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          ACTUAL_PARENT="$(git rev-parse HEAD^)"
+          echo "RUNNER_CHECKOUT_SHA=$ACTUAL_SHA"
+          echo "RUNNER_CHECKOUT_PARENT=$ACTUAL_PARENT"
+          test "$ACTUAL_SHA" = "a1f6a254cf6ac24de4a8005ba469404024dc4c40"
+          test "$ACTUAL_PARENT" = "c49bba5c9bca570a7234045b15d319aba335fc28"
+          test -z "$(git status --porcelain)"
+          grep -F 'MARKETING_VERSION: "1.0.0"' project.yml
+          grep -F 'CURRENT_PROJECT_VERSION: 2' project.yml
+          grep -F 'ICTRL_BUNDLE_PREFIX = com.openminis' Config/Signing.xcconfig
+          test -z "$(git diff --name-only c49bba5c9bca570a7234045b15d319aba335fc28 a1f6a254cf6ac24de4a8005ba469404024dc4c40 -- project.yml iCTRLApp/Info.plist Config '*.entitlements')"
+          echo "SOURCE_CURRENT_PROJECT_VERSION=2"
+          echo "MARKETING_VERSION=1.0.0"
+          echo "BUNDLE_ID=com.openminis.ictrl"
+          echo "SIGNING_METADATA_CONTINUITY=PASS"
+
+      - name: Select Xcode 16.4
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '16.4'
+
+      - name: Record native environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "MACOS_VERSION=$(sw_vers -productVersion)"
+          xcodebuild -version
+          xcrun swift --version
+          echo "SDK=$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)"
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate project and fetch framework without source mutation
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash Scripts/fetch-idevice.sh
+          xcodegen generate --quiet
+          test -z "$(git status --porcelain)"
+          git diff --exit-code
+          git diff --cached --exit-code
+          echo "PRE_BUILD_SOURCE_CLEAN=YES"
+
+      - name: Native compile exact repair as build 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE_PREFIX="$(sed -nE 's/^ICTRL_BUNDLE_PREFIX[[:space:]]*=[[:space:]]*([^[:space:]]+).*/\1/p' Config/Signing.xcconfig)"
+          test "$BUNDLE_PREFIX" = "com.openminis"
+          OUT="$PWD/build/a1f6a25-build3"
+          mkdir -p "$OUT"
+
+          set +e
+          set -o pipefail
+          xcodebuild build \
+            -project iCTRL.xcodeproj \
+            -target iCTRL \
+            -configuration Debug \
+            -sdk iphoneos \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY= \
+            DEVELOPMENT_TEAM= \
+            ICTRL_BUNDLE_PREFIX="$BUNDLE_PREFIX" \
+            MARKETING_VERSION=1.0.0 \
+            CURRENT_PROJECT_VERSION=3 \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            CONFIGURATION_BUILD_DIR="$OUT/Debug-iphoneos" \
+            SYMROOT="$OUT" \
+            OBJROOT="$OUT/obj" \
+            2>&1 | tee /tmp/xcodebuild-a1f6a25-build3.log
+          XCODEBUILD_EXIT_CODE="${PIPESTATUS[0]}"
+          set -e
+
+          echo "XCODEBUILD_EXIT_CODE=$XCODEBUILD_EXIT_CODE"
+          if [ "$XCODEBUILD_EXIT_CODE" -ne 0 ]; then
+            echo "CANDIDATE_RELEVANT_ERRORS_BEGIN"
+            grep -F 'RemotePairingEndpointOracle.swift:' /tmp/xcodebuild-a1f6a25-build3.log | grep 'error:' || true
+            echo "CANDIDATE_RELEVANT_ERRORS_END"
+            exit "$XCODEBUILD_EXIT_CODE"
+          fi
+
+          grep -F '** BUILD SUCCEEDED **' /tmp/xcodebuild-a1f6a25-build3.log
+          APP="$OUT/Debug-iphoneos/iCTRL.app"
+          test -d "$APP"
+
+          ORACLE_COMPILE_LINES="$(grep -E 'SwiftCompile.*RemotePairingEndpointOracle\.swift|Compiling.*RemotePairingEndpointOracle\.swift' /tmp/xcodebuild-a1f6a25-build3.log || true)"
+          test -n "$ORACLE_COMPILE_LINES"
+          echo "REMOTEPAIRING_ORACLE_COMPILED=YES"
+          printf '%s\n' "$ORACLE_COMPILE_LINES"
+
+          ORACLE_WARNING_COUNT="$(grep -F 'RemotePairingEndpointOracle.swift:' /tmp/xcodebuild-a1f6a25-build3.log | grep -c 'warning:' || true)"
+          ORACLE_ERROR_COUNT="$(grep -F 'RemotePairingEndpointOracle.swift:' /tmp/xcodebuild-a1f6a25-build3.log | grep -c 'error:' || true)"
+          echo "CANDIDATE_RELEVANT_WARNING_COUNT=$ORACLE_WARNING_COUNT"
+          echo "CANDIDATE_RELEVANT_ERROR_COUNT=$ORACLE_ERROR_COUNT"
+          echo "CANDIDATE_RELEVANT_WARNINGS_BEGIN"
+          grep -F 'RemotePairingEndpointOracle.swift:' /tmp/xcodebuild-a1f6a25-build3.log | grep 'warning:' || true
+          echo "CANDIDATE_RELEVANT_WARNINGS_END"
+          echo "CANDIDATE_RELEVANT_ERRORS_BEGIN"
+          grep -F 'RemotePairingEndpointOracle.swift:' /tmp/xcodebuild-a1f6a25-build3.log | grep 'error:' || true
+          echo "CANDIDATE_RELEVANT_ERRORS_END"
+          test "$ORACLE_ERROR_COUNT" -eq 0
+
+          BUILD_TARGET_TRIPLE="$(grep -oE -- '-target arm64-apple-ios[^ ]+' /tmp/xcodebuild-a1f6a25-build3.log | awk '{print $2}' | sort -u | head -n 1)"
+          test -n "$BUILD_TARGET_TRIPLE"
+          echo "BUILD_TARGET_TRIPLE=$BUILD_TARGET_TRIPLE"
+
+          STATUS="$(git status --porcelain)"
+          echo "POST_BUILD_GIT_STATUS_BEGIN"
+          printf '%s\n' "$STATUS"
+          echo "POST_BUILD_GIT_STATUS_END"
+          test -z "$STATUS"
+          git diff --exit-code
+          git diff --cached --exit-code
+          echo "POST_BUILD_SOURCE_CLEAN=YES"
+
+      - name: Verify repair presence and package unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$PWD/build/a1f6a25-build3"
+          APP="$OUT/Debug-iphoneos/iCTRL.app"
+          PLIST="$APP/Info.plist"
+
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")"
+          MARKETING_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")"
+          BUILD_NUMBER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")"
+          EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLIST")"
+
+          echo "PACKAGED_BUNDLE_ID=$BUNDLE_ID"
+          echo "PACKAGED_MARKETING_VERSION=$MARKETING_VERSION"
+          echo "PACKAGED_BUILD_NUMBER=$BUILD_NUMBER"
+          echo "PACKAGED_EXECUTABLE=$EXECUTABLE"
+
+          test "$BUNDLE_ID" = "com.openminis.ictrl"
+          test "$MARKETING_VERSION" = "1.0.0"
+          test "$BUILD_NUMBER" = "3"
+          test -f "$APP/$EXECUTABLE"
+          test -x "$APP/$EXECUTABLE"
+
+          strings "$APP/$EXECUTABLE" > /tmp/ictrl-a1f6a25-build3.strings
+          grep -F 'CANONICAL_MEMBER_PROMOTED' /tmp/ictrl-a1f6a25-build3.strings
+          grep -F 'AMBIGUITY_EPOCH_ENDED' /tmp/ictrl-a1f6a25-build3.strings
+          echo "REPAIR_PRESENCE_CHECK=PASS"
+
+          test ! -d "$APP/_CodeSignature"
+          if codesign -dv "$APP" >/tmp/ictrl-codesign.txt 2>&1; then
+            cat /tmp/ictrl-codesign.txt
+            echo "Unexpected pre-signing detected"
+            exit 1
+          fi
+          echo "IPA_PRE_SIGNED=NO"
+          echo "SIDESTORE_EXPECTED_TO_RESIGN=YES"
+
+          test -z "$(git diff --name-only c49bba5c9bca570a7234045b15d319aba335fc28 a1f6a254cf6ac24de4a8005ba469404024dc4c40 -- project.yml iCTRLApp/Info.plist Config '*.entitlements')"
+          if git grep -n -E 'com\.apple\.developer\.networking\.networkextension|NetworkExtension' -- '*.entitlements' >/tmp/entitlement-networkextension.txt 2>/dev/null; then
+            cat /tmp/entitlement-networkextension.txt
+            exit 1
+          fi
+          echo "NEW_PRIVILEGED_ENTITLEMENT_FOUND=NO"
+          echo "ENTITLEMENTS_REVIEW=PASS"
+
+          PACKAGE="$OUT/package"
+          IPA="$GITHUB_WORKSPACE/iCTRL-a1f6a25-build3-unsigned.ipa"
+          rm -rf "$PACKAGE" "$IPA"
+          mkdir -p "$PACKAGE/Payload"
+          cp -R "$APP" "$PACKAGE/Payload/"
+          cd "$PACKAGE"
+          zip -qry "$IPA" Payload/
+          cd "$GITHUB_WORKSPACE"
+
+          python3 - "$IPA" <<'PY'
+          import sys, zipfile
+          ipa = sys.argv[1]
+          with zipfile.ZipFile(ipa) as z:
+              names = z.namelist()
+          if not names:
+              raise SystemExit("IPA is empty")
+          top = {name.split("/", 1)[0] for name in names if name}
+          second = {
+              name.split("/")[1]
+              for name in names
+              if name.startswith("Payload/") and len(name.split("/")) > 1 and name.split("/")[1]
+          }
+          if top != {"Payload"}:
+              raise SystemExit(f"unexpected top-level IPA entries: {sorted(top)}")
+          if second != {"iCTRL.app"}:
+              raise SystemExit(f"unexpected Payload entries: {sorted(second)}")
+          print("PAYLOAD_STRUCTURE_VALID=YES")
+          PY
+
+          SHA256="$(shasum -a 256 "$IPA" | awk '{print $1}')"
+          FILE_SIZE="$(stat -f%z "$IPA")"
+          echo "IPA_FILENAME=$(basename "$IPA")"
+          echo "IPA_SHA256=$SHA256"
+          echo "IPA_FILE_SIZE=$FILE_SIZE"
+          test -s "$IPA"
+          test -z "$(git status --porcelain)"
+          echo "FINAL_SOURCE_CLEAN=YES"
+
+      - name: Upload exactly one build-3 IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: iCTRL-a1f6a25-build3-unsigned
+          path: iCTRL-a1f6a25-build3-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
