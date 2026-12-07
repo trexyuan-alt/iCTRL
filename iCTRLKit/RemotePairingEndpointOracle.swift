@@ -38,6 +38,79 @@ private struct RemotePairingGeneration {
     var invalidationReason: String?
 }
 
+private let remotePairingMultipleDiagnosticLimit = 16
+
+private struct RemotePairingServiceProvenance {
+    var lastAddAt: Date?
+    var lastResolveSuccessAt: Date?
+    var addCount: UInt64
+}
+
+fileprivate struct RemotePairingMultipleServiceDiagnosticEntry {
+    let generation: UInt64
+    let state: String
+    let serviceName: String
+    let regtype: String
+    let domain: String
+    let interfaceIndex: UInt32
+    let discoveredAt: Date
+    let resolvedAt: Date?
+    let port: Int?
+    let identifier: String?
+    let lastAddAt: Date?
+    let lastResolveSuccessAt: Date?
+    let addCount: UInt64
+
+    func jsonValue() -> JSONValue {
+        .object([
+            "generation": .int(Int(generation)),
+            "state": .string(state),
+            "service_name": .string(serviceName),
+            "regtype": .string(regtype),
+            "domain": .string(domain),
+            "interface_index": .int(Int(interfaceIndex)),
+            "discovered_at": .string(remotePairingDiagnosticISO(discoveredAt)),
+            "resolved_at": resolvedAt.map { .string(remotePairingDiagnosticISO($0)) } ?? .null,
+            "port": port.map { .int($0) } ?? .null,
+            "identifier": identifier.map { .string($0) } ?? .null,
+            "last_add_at": lastAddAt.map { .string(remotePairingDiagnosticISO($0)) } ?? .null,
+            "last_resolve_success_at": lastResolveSuccessAt.map {
+                .string(remotePairingDiagnosticISO($0))
+            } ?? .null,
+            "add_count": .int(Int(addCount)),
+        ])
+    }
+}
+
+fileprivate struct RemotePairingMultipleServicesDiagnosticSnapshot {
+    let publisherInstanceID: String
+    let ambiguityGeneration: UInt64
+    let capturedAt: Date
+    let publisherEpochStartedAt: Date
+    let totalValidCount: Int
+    let services: [RemotePairingMultipleServiceDiagnosticEntry]
+
+    func jsonObject() -> [String: JSONValue] {
+        [
+            "available": .bool(true),
+            "publisher_instance_id": .string(publisherInstanceID),
+            "ambiguity_generation": .int(Int(ambiguityGeneration)),
+            "captured_at": .string(remotePairingDiagnosticISO(capturedAt)),
+            "publisher_epoch_started_at": .string(remotePairingDiagnosticISO(publisherEpochStartedAt)),
+            "total_valid_count": .int(totalValidCount),
+            "captured_count": .int(services.count),
+            "truncated": .bool(totalValidCount > services.count),
+            "services": .array(services.map { $0.jsonValue() }),
+        ]
+    }
+}
+
+private func remotePairingDiagnosticISO(_ date: Date) -> String {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return formatter.string(from: date)
+}
+
 private final class RemotePairingBrowseContext {
     let publisher: RemotePairingPublisherState
     let startupToken: UUID
@@ -75,6 +148,7 @@ private struct RemotePairingResolveRegistration {
 
 fileprivate final class RemotePairingPublisherState {
     let publisherInstanceID = UUID().uuidString
+    let publisherEpochStartedAt = Date()
     let queue = DispatchQueue(label: "com.openminis.ictrl.remotepairing-oracle")
     private let queueKey = DispatchSpecificKey<UInt8>()
     private let lock = NSLock()
@@ -87,6 +161,7 @@ fileprivate final class RemotePairingPublisherState {
     private var nextGeneration: UInt64 = 0
     private var active: [RemotePairingServiceKey: UInt64] = [:]
     private var generations: [UInt64: RemotePairingGeneration] = [:]
+    private var serviceProvenance: [RemotePairingServiceKey: RemotePairingServiceProvenance] = [:]
     private var cachedGeneration: UInt64?
     private var resolveRefs: [UUID: RemotePairingResolveRegistration] = [:]
     private var ambiguityGeneration: UInt64?
@@ -285,8 +360,22 @@ fileprivate final class RemotePairingPublisherState {
 
     private func handleAdd(_ key: RemotePairingServiceKey, startupToken: UUID) {
         guard acceptsCallback(startupToken: startupToken) else { return }
+        let now = Date()
         let generation: UInt64
         lock.lock()
+        if var provenance = serviceProvenance[key] {
+            provenance.lastAddAt = now
+            if provenance.addCount < UInt64.max {
+                provenance.addCount += 1
+            }
+            serviceProvenance[key] = provenance
+        } else {
+            serviceProvenance[key] = RemotePairingServiceProvenance(
+                lastAddAt: now,
+                lastResolveSuccessAt: nil,
+                addCount: 1
+            )
+        }
         if let existing = active[key],
            let record = generations[existing],
            record.state != .invalid {
@@ -394,6 +483,16 @@ fileprivate final class RemotePairingPublisherState {
             lock.unlock()
             return
         }
+        if var provenance = serviceProvenance[key] {
+            provenance.lastResolveSuccessAt = now
+            serviceProvenance[key] = provenance
+        } else {
+            serviceProvenance[key] = RemotePairingServiceProvenance(
+                lastAddAt: nil,
+                lastResolveSuccessAt: now,
+                addCount: 0
+            )
+        }
 
         if record.state == .valid {
             let materialChanged =
@@ -425,8 +524,8 @@ fileprivate final class RemotePairingPublisherState {
             next.wireProtocolVersion = wireProtocolVersion
             generations[replacement] = next
             cachedGeneration = replacement
-            let validCount = active.values.filter { generations[$0]?.state == .valid }.count
-            if validCount > 1 {
+            let validInventory = validDiagnosticInventoryLocked()
+            if validInventory.totalCount > 1 {
                 wasAmbiguous = true
                 let ambiguity = allocateGenerationLocked(
                     key: nil, discoveredAt: now, source: "PUBLISHER_STATE", state: .invalid
@@ -437,6 +536,12 @@ fileprivate final class RemotePairingPublisherState {
                 generations[ambiguity] = ambiguityRecord
                 ambiguityGeneration = ambiguity
                 cachedGeneration = nil
+                captureMultipleServicesDiagnosticLocked(
+                    entries: validInventory.captured,
+                    totalValidCount: validInventory.totalCount,
+                    ambiguityGeneration: ambiguity,
+                    capturedAt: now
+                )
                 publications.append(publicationLocked(ambiguityRecord))
             } else {
                 publications.append(publicationLocked(next))
@@ -454,8 +559,8 @@ fileprivate final class RemotePairingPublisherState {
         record.wireProtocolVersion = wireProtocolVersion
         generations[generation] = record
         cachedGeneration = generation
-        let validCount = active.values.filter { generations[$0]?.state == .valid }.count
-        if validCount > 1 {
+        let validInventory = validDiagnosticInventoryLocked()
+        if validInventory.totalCount > 1 {
             wasAmbiguous = true
             let ambiguity = allocateGenerationLocked(
                 key: nil, discoveredAt: now, source: "PUBLISHER_STATE", state: .invalid
@@ -466,6 +571,12 @@ fileprivate final class RemotePairingPublisherState {
             generations[ambiguity] = ambiguityRecord
             ambiguityGeneration = ambiguity
             cachedGeneration = nil
+            captureMultipleServicesDiagnosticLocked(
+                entries: validInventory.captured,
+                totalValidCount: validInventory.totalCount,
+                ambiguityGeneration: ambiguity,
+                capturedAt: now
+            )
             publications.append(publicationLocked(ambiguityRecord))
         } else {
             publications.append(publicationLocked(record))
@@ -554,6 +665,88 @@ fileprivate final class RemotePairingPublisherState {
         publications.forEach { emit($0) }
     }
 
+    private func diagnosticEntryLess(
+        _ lhs: RemotePairingMultipleServiceDiagnosticEntry,
+        _ rhs: RemotePairingMultipleServiceDiagnosticEntry
+    ) -> Bool {
+        if lhs.generation != rhs.generation { return lhs.generation < rhs.generation }
+        if lhs.interfaceIndex != rhs.interfaceIndex { return lhs.interfaceIndex < rhs.interfaceIndex }
+        if lhs.serviceName != rhs.serviceName { return lhs.serviceName < rhs.serviceName }
+        if lhs.regtype != rhs.regtype { return lhs.regtype < rhs.regtype }
+        return lhs.domain < rhs.domain
+    }
+
+    private func validDiagnosticInventoryLocked() -> (
+        totalCount: Int,
+        captured: [RemotePairingMultipleServiceDiagnosticEntry]
+    ) {
+        var totalCount = 0
+        var captured: [RemotePairingMultipleServiceDiagnosticEntry] = []
+        for pair in active {
+            guard let record = generations[pair.value], record.state == .valid else { continue }
+            totalCount += 1
+            let provenance = serviceProvenance[pair.key]
+            let entry = RemotePairingMultipleServiceDiagnosticEntry(
+                generation: record.generation,
+                state: "VALID",
+                serviceName: pair.key.serviceName,
+                regtype: pair.key.regtype,
+                domain: pair.key.domain,
+                interfaceIndex: pair.key.interfaceIndex,
+                discoveredAt: record.discoveredAt,
+                resolvedAt: record.resolvedAt,
+                port: record.port,
+                identifier: record.identifier,
+                lastAddAt: provenance?.lastAddAt,
+                lastResolveSuccessAt: provenance?.lastResolveSuccessAt,
+                addCount: provenance?.addCount ?? 0
+            )
+            captured.append(entry)
+            captured.sort(by: diagnosticEntryLess)
+            if captured.count > remotePairingMultipleDiagnosticLimit {
+                captured.removeLast()
+            }
+        }
+        return (totalCount, captured)
+    }
+
+    private func captureMultipleServicesDiagnosticLocked(
+        entries: [RemotePairingMultipleServiceDiagnosticEntry],
+        totalValidCount: Int,
+        ambiguityGeneration: UInt64,
+        capturedAt: Date
+    ) {
+        let snapshot = RemotePairingMultipleServicesDiagnosticSnapshot(
+            publisherInstanceID: publisherInstanceID,
+            ambiguityGeneration: ambiguityGeneration,
+            capturedAt: capturedAt,
+            publisherEpochStartedAt: publisherEpochStartedAt,
+            totalValidCount: totalValidCount,
+            services: entries
+        )
+        RemotePairingEndpointOracle.retainMultipleServicesDiagnostic(snapshot)
+    }
+
+    private func ensureMultipleServicesDiagnosticLocked(
+        entries: [RemotePairingMultipleServiceDiagnosticEntry],
+        totalValidCount: Int,
+        ambiguityGeneration: UInt64,
+        capturedAt: Date
+    ) {
+        guard !RemotePairingEndpointOracle.hasMultipleServicesDiagnostic(
+            publisherInstanceID: publisherInstanceID,
+            ambiguityGeneration: ambiguityGeneration
+        ) else {
+            return
+        }
+        captureMultipleServicesDiagnosticLocked(
+            entries: entries,
+            totalValidCount: totalValidCount,
+            ambiguityGeneration: ambiguityGeneration,
+            capturedAt: capturedAt
+        )
+    }
+
     private func iso(_ date: Date) -> String {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -635,29 +828,41 @@ fileprivate final class RemotePairingPublisherState {
             }
         }
 
-        let valid = active.compactMap { pair -> RemotePairingGeneration? in
-            guard let record = generations[pair.value], record.state == .valid else { return nil }
-            return record
-        }
-        if valid.count == 1, let record = valid.first {
+        let validInventory = validDiagnosticInventoryLocked()
+        if validInventory.totalCount == 1,
+           let generation = validInventory.captured.first?.generation,
+           let record = generations[generation] {
             cachedGeneration = record.generation
             return publicationLocked(record)
         }
-        if valid.count > 1 {
+        if validInventory.totalCount > 1 {
             wasAmbiguous = true
             if let generation = ambiguityGeneration,
                let record = generations[generation] {
+                ensureMultipleServicesDiagnosticLocked(
+                    entries: validInventory.captured,
+                    totalValidCount: validInventory.totalCount,
+                    ambiguityGeneration: generation,
+                    capturedAt: Date()
+                )
                 return publicationLocked(record)
             }
+            let now = Date()
             let generation = allocateGenerationLocked(
-                key: nil, discoveredAt: Date(), source: "PUBLISHER_STATE", state: .invalid
+                key: nil, discoveredAt: now, source: "PUBLISHER_STATE", state: .invalid
             )
             var record = generations[generation]!
-            record.invalidatedAt = Date()
+            record.invalidatedAt = now
             record.invalidationReason = "MULTIPLE_CURRENT_SERVICES"
             generations[generation] = record
             ambiguityGeneration = generation
             cachedGeneration = nil
+            captureMultipleServicesDiagnosticLocked(
+                entries: validInventory.captured,
+                totalValidCount: validInventory.totalCount,
+                ambiguityGeneration: generation,
+                capturedAt: now
+            )
             return publicationLocked(record)
         }
 
@@ -837,6 +1042,33 @@ enum RemotePairingEndpointOracle {
     private static var lifecycleHandler: RemotePairingLifecycleHandler?
     private static var publisher = RemotePairingPublisherState()
     private static let resolveLock = NSLock()
+    private static let multipleServicesDiagnosticLock = NSLock()
+    private static var latestMultipleServicesDiagnostic: RemotePairingMultipleServicesDiagnosticSnapshot?
+
+    fileprivate static func retainMultipleServicesDiagnostic(
+        _ snapshot: RemotePairingMultipleServicesDiagnosticSnapshot
+    ) {
+        multipleServicesDiagnosticLock.lock()
+        latestMultipleServicesDiagnostic = snapshot
+        multipleServicesDiagnosticLock.unlock()
+    }
+
+    fileprivate static func hasMultipleServicesDiagnostic(
+        publisherInstanceID: String,
+        ambiguityGeneration: UInt64
+    ) -> Bool {
+        multipleServicesDiagnosticLock.lock()
+        defer { multipleServicesDiagnosticLock.unlock() }
+        return latestMultipleServicesDiagnostic?.publisherInstanceID == publisherInstanceID &&
+            latestMultipleServicesDiagnostic?.ambiguityGeneration == ambiguityGeneration
+    }
+
+    static func multipleServicesDiagnostic() -> [String: JSONValue] {
+        multipleServicesDiagnosticLock.lock()
+        let snapshot = latestMultipleServicesDiagnostic
+        multipleServicesDiagnosticLock.unlock()
+        return snapshot?.jsonObject() ?? ["available": .bool(false)]
+    }
 
     static func setLifecyclePublicationHandler(_ handler: RemotePairingLifecycleHandler?) {
         publisherLock.lock()

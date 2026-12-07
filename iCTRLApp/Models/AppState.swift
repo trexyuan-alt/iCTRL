@@ -156,6 +156,13 @@ class AppState: ObservableObject {
                     completion(result.0, result.1)
                 }
 
+            case "get_remotepairing_multiple_services_diagnostic":
+                guard params == nil || params?.isEmpty == true else {
+                    completion(nil, .invalidParams)
+                    return
+                }
+                completion(RemotePairingEndpointOracle.multipleServicesDiagnostic(), nil)
+
             case "publisher_authority_proof":
                 guard let params,
                       params.count == 3,
