@@ -6,6 +6,7 @@ on:
       - owner-arm-ui-20261114
       - owner-arm-authoritative-refresh-20261117
       - owner-lifecycle-client-wiring-20261119
+      - diag/ictrl-status-r1-1145c13d-native-build
 
 permissions:
   contents: read
@@ -102,10 +103,177 @@ jobs:
           grep -A20 -F 'func setApplicationActive(_ active: Bool)' iCTRLApp/Models/AppState.swift | grep -F 'ownerAuthorityRefreshWorkItem?.cancel()'
           ! grep -F 'DispatchQueue.main.asyncAfter(deadline: .now() + 2.0' iCTRLApp/Models/AppState.swift
 
+      - name: Owner authority canonical parser zero-phone test
+        shell: bash
+        run: |
+          set -euo pipefail
+          ! grep -F 'obj["execution_ready"]' iCTRLApp/Models/OwnerControlClient.swift
+          ! grep -F 'obj["service_state"]' iCTRLApp/Models/OwnerControlClient.swift
+          cat >/tmp/owner-parser-stubs.swift <<'SWIFT'
+          import Foundation
+
+          enum KeychainStore {
+              static func load(account: String) -> Data? { nil }
+              static func save(_ data: Data, account: String) {}
+              static func clear(account: String) {}
+          }
+
+          enum SecureEnvelope {
+              static func randomBytes(_ count: Int) -> Data? { Data(repeating: 0, count: count) }
+          }
+
+          extension Data {
+              var hexString: String { map { String(format: "%02x", $0) }.joined() }
+          }
+
+          enum JSONValue {
+              case string(String)
+              func toAny() -> Any {
+                  switch self {
+                  case .string(let value): return value
+                  }
+              }
+          }
+          SWIFT
+          cat >/tmp/owner-parser-main.swift <<'SWIFT'
+          import Foundation
+
+          func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
+              if !condition() {
+                  fputs("FAIL: \(message)\n", stderr)
+                  exit(1)
+              }
+          }
+
+          final class MockURLProtocol: URLProtocol {
+              static var responseBody = Data()
+
+              override class func canInit(with request: URLRequest) -> Bool { true }
+              override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+              override func startLoading() {
+                  let response = HTTPURLResponse(
+                      url: request.url!,
+                      statusCode: 200,
+                      httpVersion: "HTTP/1.1",
+                      headerFields: ["Content-Type": "application/json"]
+                  )!
+                  client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                  client?.urlProtocol(self, didLoad: Self.responseBody)
+                  client?.urlProtocolDidFinishLoading(self)
+              }
+
+              override func stopLoading() {}
+          }
+
+          let credential = OwnerControlCredential(
+              baseURL: "https://owner.example.invalid",
+              identity: "ci-owner",
+              token: String(repeating: "0", count: 64),
+              createdAt: Date()
+          )
+
+          func statusResult(_ object: [String: Any]) -> Result<OwnerAuthorityStatus, Error> {
+              MockURLProtocol.responseBody = try! JSONSerialization.data(withJSONObject: object)
+              let configuration = URLSessionConfiguration.ephemeral
+              configuration.protocolClasses = [MockURLProtocol.self]
+              let client = OwnerControlClient(
+                  credential: credential,
+                  session: URLSession(configuration: configuration)
+              )
+              let semaphore = DispatchSemaphore(value: 0)
+              var captured: Result<OwnerAuthorityStatus, Error>?
+              client.status {
+                  captured = $0
+                  semaphore.signal()
+              }
+              expect(semaphore.wait(timeout: .now() + 5) == .success, "status callback timed out")
+              return captured!
+          }
+
+          let disarmed: [String: Any] = [
+              "ok": true,
+              "owner_armed": false,
+              "authority_epoch": 21,
+              "armed_generation": 0,
+              "absolute_expires_at": "",
+              "control_state": "STOPPED",
+              "control_generation": 5,
+          ]
+
+          switch statusResult(disarmed) {
+          case .success(let status):
+              expect(status.uiState == .disarmed, "canonical DISARMED+STOPPED must parse as DISARMED")
+          case .failure:
+              expect(false, "canonical DISARMED+STOPPED must not fail")
+          }
+
+          var armed = disarmed
+          armed["owner_armed"] = true
+          armed["armed_generation"] = 3
+          armed["control_state"] = "RUNNING"
+          armed["control_generation"] = 3
+          switch statusResult(armed) {
+          case .success(let status):
+              expect(status.uiState == .armed, "canonical armed response must parse as ARMED")
+          case .failure:
+              expect(false, "canonical armed response must not fail")
+          }
+
+          for key in [
+              "owner_armed",
+              "authority_epoch",
+              "armed_generation",
+              "absolute_expires_at",
+              "control_state",
+              "control_generation",
+          ] {
+              var missing = disarmed
+              missing.removeValue(forKey: key)
+              switch statusResult(missing) {
+              case .success:
+                  expect(false, "missing canonical field \(key) must fail closed")
+              case .failure:
+                  break
+              }
+          }
+
+          var malformed = disarmed
+          malformed["control_state"] = "BROKEN"
+          switch statusResult(malformed) {
+          case .success:
+              expect(false, "malformed control_state must fail closed")
+          case .failure:
+              break
+          }
+
+          print("PASS actual OwnerControlClient canonical parser: DISARMED, ARMED, missing/malformed fail closed")
+          SWIFT
+          cp /tmp/owner-parser-main.swift /tmp/main.swift
+          swiftc \
+            /tmp/owner-parser-stubs.swift \
+            iCTRLApp/Models/OwnerAuthorityStatus.swift \
+            iCTRLApp/Models/OwnerControlClient.swift \
+            /tmp/main.swift \
+            -o /tmp/owner-parser-zero-phone-test
+          /tmp/owner-parser-zero-phone-test
+
       - name: Select Xcode 16.4
         uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: '16.4'
+
+      - name: Verify native build environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "RUNNER_OS=$RUNNER_OS"
+          echo "RUNNER_ARCH=$RUNNER_ARCH"
+          sw_vers
+          xcodebuild -version
+          test "$(xcodebuild -version | head -n 1)" = "Xcode 16.4"
+          echo "IPHONEOS_SDK=$(xcrun --sdk iphoneos --show-sdk-version)"
+
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -143,6 +311,36 @@ jobs:
             exit 1
           fi
 
+      - name: Inspect normal Companion built product
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$PWD/build/companion-only"
+          APP="$OUT/Debug-iphoneos/iCTRL.app"
+          test -d "$APP"
+          test -f "$APP/ictrl_rpc.py"
+          test -f "$APP/SKILL.md"
+          RPC_COUNT="$(find "$APP" -type f -name 'ictrl_rpc.py' -print | wc -l | tr -d ' ')"
+          test "$RPC_COUNT" = "1"
+          RPC_PATH="$APP/ictrl_rpc.py"
+          RPC_REL="$(basename "$RPC_PATH")"
+          test "$(dirname "$RPC_PATH")" = "$APP"
+          test "$RPC_REL" = "ictrl_rpc.py"
+          grep -F 'Self.bundledResource(named: "ictrl_rpc", ext: "py")' iCTRLKit/JSONRPCServer.swift
+          grep -F 'b.url(forResource: name, withExtension: ext)' iCTRLKit/JSONRPCServer.swift
+          XCTEST_ARTIFACT_COUNT="$(find "$OUT" \( -name '*.xctest' -o -name 'iCTRLUITests-Runner.app' -o -name 'XCTest.framework' \) -print | wc -l | tr -d ' ')"
+          test "$XCTEST_ARTIFACT_COUNT" = "0"
+          test ! -e "$OUT/Debug-iphoneos/iCTRLUITests-Runner.app"
+          test -z "$(find "$APP" -name 'XCTest.framework' -print -quit)"
+          echo "APP_PRODUCT_CREATED=YES"
+          echo "ICTRL_RPC_PY_PRESENT_IN_APP_PRODUCT=YES"
+          echo "ICTRL_RPC_PY_BUNDLE_PATH=$RPC_REL"
+          echo "ICTRL_RPC_RUNTIME_LOOKUP_MATCHES_BUNDLE=YES"
+          echo "SKILL_MD_PRESENT_AS_EXPECTED=YES"
+          echo "XCTEST_ARTIFACT_COUNT=$XCTEST_ARTIFACT_COUNT"
+          echo "ICTRLUITESTS_RUNNER_PRESENT=NO"
+          echo "XCTEST_FRAMEWORK_PRESENT=NO"
+
       - name: Package only normal iCTRL.ipa
         shell: bash
         run: |
@@ -157,11 +355,16 @@ jobs:
           zip -qr "$GITHUB_WORKSPACE/iCTRL.ipa" Payload/
           cd "$GITHUB_WORKSPACE"
           unzip -l iCTRL.ipa | tee /tmp/ipa-list.txt
+          unzip -Z1 iCTRL.ipa | tee /tmp/ipa-names.txt
+          grep -Fx 'Payload/iCTRL.app/ictrl_rpc.py' /tmp/ipa-names.txt
+          grep -Fx 'Payload/iCTRL.app/SKILL.md' /tmp/ipa-names.txt
           if grep -E 'iCTRLUITests-Runner|\.xctest|XCTest\.framework' /tmp/ipa-list.txt; then
             echo "Runner/XCTest content found in normal Companion IPA"
             exit 1
           fi
-          shasum -a 256 iCTRL.ipa
+          IPA_SHA256="$(shasum -a 256 iCTRL.ipa | awk '{print $1}')"
+          echo "IPA_SHA256=$IPA_SHA256"
+          echo "IPA_CONTAINS_ICTRL_RPC_PY=YES"
 
       - name: Upload normal Companion IPA only
         uses: actions/upload-artifact@v4
