@@ -25,6 +25,13 @@ targets:
       # Shared with the runner: one string table for both processes, so a phrase
       # the user sees in a notification matches the one in the app.
       - path: iCTRLUITests/Localized.swift
+      # The normal ZERO-XCTEST Companion serves these bootstrap resources too.
+      # /whoami can be healthy without them, so keep them in the application
+      # target explicitly rather than relying on the UITest bundle.
+      - path: SKILL.md
+        buildPhase: resources
+      - path: Scripts/ictrl_rpc.py
+        buildPhase: resources
 
     dependencies:
       # idevice (MIT) — the lockdown/RSD/image-mounter client that does the

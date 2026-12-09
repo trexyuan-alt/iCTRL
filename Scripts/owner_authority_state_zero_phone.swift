@@ -9,72 +9,62 @@ func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
 
 let running = OwnerAuthorityStatus(
     ownerArmed: true,
-    executionReady: true,
-    serviceState: "ON",
+    authorityEpoch: 19,
+    armedGeneration: 3,
+    absoluteExpiresAt: "2027-01-01T00:00:00Z",
     controlState: "RUNNING",
-    controlGeneration: 3,
-    controlEpoch: "0123456789abcdef0123456789abcdef"
+    controlGeneration: 3
 )
-expect(running.uiState == .armed, "ready Owner authority must map to ARMED")
+expect(running.uiState == .armed, "running Owner authority must map to ARMED")
 
-let armedNotReady = OwnerAuthorityStatus(
+let armedTransportStopped = OwnerAuthorityStatus(
     ownerArmed: true,
-    executionReady: false,
-    serviceState: "ON",
+    authorityEpoch: 20,
+    armedGeneration: 4,
+    absoluteExpiresAt: "",
     controlState: "STOPPED",
-    controlGeneration: 4,
-    controlEpoch: "0123456789abcdef0123456789abcdef"
+    controlGeneration: 4
 )
-expect(armedNotReady.uiState == .armed, "readiness loss must not hide durable Owner permission")
+expect(armedTransportStopped.uiState == .armed, "transport STOPPED must not hide durable Owner permission")
 
-let disarmedServiceOn = OwnerAuthorityStatus(
+let disarmed = OwnerAuthorityStatus(
     ownerArmed: false,
-    executionReady: false,
-    serviceState: "ON",
+    authorityEpoch: 21,
+    armedGeneration: 0,
+    absoluteExpiresAt: "",
     controlState: "STOPPED",
-    controlGeneration: 4,
-    controlEpoch: "0123456789abcdef0123456789abcdef"
+    controlGeneration: 5
 )
-expect(disarmedServiceOn.uiState == .disarmed, "service ON without Owner permission must be DISARMED")
+expect(disarmed.uiState == .disarmed, "STOPPED without Owner permission must be DISARMED")
 
-let serviceOff = OwnerAuthorityStatus(
+let invalidDisarmedRunning = OwnerAuthorityStatus(
     ownerArmed: false,
-    executionReady: false,
-    serviceState: "OFF",
-    controlState: "STOPPED",
-    controlGeneration: 5,
-    controlEpoch: "0123456789abcdef0123456789abcdef"
+    authorityEpoch: 22,
+    armedGeneration: 0,
+    absoluteExpiresAt: "",
+    controlState: "RUNNING",
+    controlGeneration: 6
 )
-expect(serviceOff.uiState == .disarmed, "service OFF must be DISARMED")
+expect(invalidDisarmedRunning.uiState == .unknown, "DISARMED cannot claim RUNNING control")
 
-let invalidServiceAuthority = OwnerAuthorityStatus(
+let invalidArmedGeneration = OwnerAuthorityStatus(
     ownerArmed: true,
-    executionReady: false,
-    serviceState: "OFF",
-    controlState: "STOPPED",
-    controlGeneration: 5,
-    controlEpoch: "0123456789abcdef0123456789abcdef"
+    authorityEpoch: 23,
+    armedGeneration: 0,
+    absoluteExpiresAt: "",
+    controlState: "RUNNING",
+    controlGeneration: 7
 )
-expect(invalidServiceAuthority.uiState == .unknown, "service OFF cannot retain Owner permission")
-
-let invalidReadyState = OwnerAuthorityStatus(
-    ownerArmed: true,
-    executionReady: true,
-    serviceState: "ON",
-    controlState: "STOPPED",
-    controlGeneration: 5,
-    controlEpoch: "0123456789abcdef0123456789abcdef"
-)
-expect(invalidReadyState.uiState == .unknown, "execution ready requires RUNNING control")
+expect(invalidArmedGeneration.uiState == .unknown, "ARMED requires an armed_generation")
 
 let invalidGeneration = OwnerAuthorityStatus(
     ownerArmed: true,
-    executionReady: true,
-    serviceState: "ON",
+    authorityEpoch: 24,
+    armedGeneration: 8,
+    absoluteExpiresAt: "",
     controlState: "RUNNING",
-    controlGeneration: 0,
-    controlEpoch: "0123456789abcdef0123456789abcdef"
+    controlGeneration: 0
 )
-expect(invalidGeneration.uiState == .unknown, "missing generation must map to UNKNOWN")
+expect(invalidGeneration.uiState == .unknown, "missing control generation must map to UNKNOWN")
 
-print("PASS owner authority/readiness/service state mapping")
+print("PASS canonical Owner authority/control state mapping")

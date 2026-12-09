@@ -8,23 +8,24 @@ enum OwnerAuthorityUIState: Equatable {
 
 struct OwnerAuthorityStatus: Equatable {
     let ownerArmed: Bool
-    let executionReady: Bool
-    let serviceState: String
+    let authorityEpoch: UInt64
+    let armedGeneration: UInt64
+    let absoluteExpiresAt: String
     let controlState: String
     let controlGeneration: UInt64
-    let controlEpoch: String
 
     var uiState: OwnerAuthorityUIState {
         guard controlGeneration > 0,
-              !controlEpoch.isEmpty,
-              serviceState == "ON" || serviceState == "OFF",
               controlState == "RUNNING" || controlState == "STOPPED" else {
             return .unknown
         }
-        if serviceState == "OFF" &&
-            (ownerArmed || executionReady || controlState != "STOPPED") { return .unknown }
-        if executionReady &&
-            (!ownerArmed || serviceState != "ON" || controlState != "RUNNING") { return .unknown }
-        return ownerArmed ? .armed : .disarmed
+        if ownerArmed {
+            // Owner permission is durable truth and must stay visible even while
+            // the execution/control transport is temporarily STOPPED.
+            guard armedGeneration > 0 else { return .unknown }
+            return .armed
+        }
+        guard armedGeneration == 0, controlState == "STOPPED" else { return .unknown }
+        return .disarmed
     }
 }

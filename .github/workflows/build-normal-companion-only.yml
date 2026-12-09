@@ -57,12 +57,13 @@ jobs:
           grep -F 'request.setValue(credential.identity, forHTTPHeaderField: "X-Owner-Identity")' iCTRLApp/Models/OwnerControlClient.swift
           grep -F 'func service(_ action: OwnerServiceAction' iCTRLApp/Models/OwnerControlClient.swift
           grep -F '.appendingPathComponent(endpoint)' iCTRLApp/Models/OwnerControlClient.swift
-          grep -F 'let executionReady = obj["execution_ready"] as? Bool' iCTRLApp/Models/OwnerControlClient.swift
-          grep -F 'let serviceState = obj["service_state"] as? String' iCTRLApp/Models/OwnerControlClient.swift
+          grep -F 'let authorityEpochNumber = obj["authority_epoch"] as? NSNumber' iCTRLApp/Models/OwnerControlClient.swift
+          grep -F 'let armedGenerationNumber = obj["armed_generation"] as? NSNumber' iCTRLApp/Models/OwnerControlClient.swift
+          grep -F 'let absoluteExpiresAt = obj["absolute_expires_at"] as? String' iCTRLApp/Models/OwnerControlClient.swift
           grep -F 'client.service(.start)' iCTRLApp/Models/AppState.swift
           grep -F 'client.service(.stop)' iCTRLApp/Models/AppState.swift
-          grep -F 'Text("Service")' iCTRLApp/Views/SettingsView.swift
-          grep -F 'Text("Execution Ready")' iCTRLApp/Views/SettingsView.swift
+          grep -F 'Text("Control")' iCTRLApp/Views/SettingsView.swift
+          ! grep -F 'Text("Execution Ready")' iCTRLApp/Views/SettingsView.swift
           python3 - <<'PY'
           from pathlib import Path
           src = Path("iCTRLApp/Models/AppState.swift").read_text()
@@ -86,6 +87,14 @@ jobs:
           grep -F 'appState.manualRefreshOwnerAuthorityStatus()' iCTRLApp/Views/SettingsView.swift
           grep -F 'Refresh Owner Status' iCTRLApp/Views/SettingsView.swift
           grep -F 'http://127.0.0.1:\(port)/whoami' iCTRLApp/Models/RunnerStatus.swift
+          python3 - <<'PY'
+          from pathlib import Path
+          project = Path("project.yml").read_text()
+          app = project[project.index("  iCTRL:"):project.index("  iCTRLUITests:")]
+          assert "- path: SKILL.md" in app
+          assert "- path: Scripts/ictrl_rpc.py" in app
+          print("PASS normal Companion bundles Skill + Python reference client")
+          PY
           ! grep -A70 -F 'func refreshOwnerAuthorityStatus()' iCTRLApp/Models/AppState.swift | grep -E 'client\.(arm|off)'
           ! grep -A24 -F 'private func scheduleOwnerAuthorityRefreshIfNeeded()' iCTRLApp/Models/AppState.swift | grep -E 'startOwnerControl|stopOwnerControl|client\.(arm|off)'
           grep -A22 -F '// A failed read must never preserve a stale ARMED display.' iCTRLApp/Models/AppState.swift | grep -F 'ownerAuthorityState = .unknown'

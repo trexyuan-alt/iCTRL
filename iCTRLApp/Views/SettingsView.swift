@@ -206,17 +206,11 @@ struct SettingsView: View {
 
             if let status = appState.ownerAuthorityStatus {
                 HStack {
-                    Text("Service")
+                    Text("Control")
                     Spacer()
-                    Text(status.serviceState)
+                    Text(status.controlState)
                         .font(.system(.body, design: .monospaced))
                         .foregroundColor(.secondary)
-                }
-                HStack {
-                    Text("Execution Ready")
-                    Spacer()
-                    Text(status.executionReady ? "READY" : "NOT READY")
-                        .foregroundColor(status.executionReady ? .green : .secondary)
                 }
                 HStack {
                     Text("Generation")

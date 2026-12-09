@@ -190,29 +190,29 @@ final class OwnerControlClient {
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   obj["ok"] as? Bool == true,
                   let ownerArmed = obj["owner_armed"] as? Bool,
-                  let executionReady = obj["execution_ready"] as? Bool,
-                  let serviceState = obj["service_state"] as? String,
+                  let authorityEpochNumber = obj["authority_epoch"] as? NSNumber,
+                  let armedGenerationNumber = obj["armed_generation"] as? NSNumber,
+                  let absoluteExpiresAt = obj["absolute_expires_at"] as? String,
                   let controlState = obj["control_state"] as? String,
-                  let generationNumber = obj["control_generation"] as? NSNumber,
-                  let controlEpoch = obj["control_epoch"] as? String else {
+                  let generationNumber = obj["control_generation"] as? NSNumber else {
                 completion(.failure(error == nil ? OwnerControlClientError.rejected : OwnerControlClientError.transportFailed))
                 return
             }
             let generation = generationNumber.uint64Value
+            let authorityEpoch = authorityEpochNumber.uint64Value
+            let armedGeneration = armedGenerationNumber.uint64Value
             guard generation > 0,
-                  !controlEpoch.isEmpty,
-                  serviceState == "ON" || serviceState == "OFF",
                   controlState == "RUNNING" || controlState == "STOPPED" else {
                 completion(.failure(OwnerControlClientError.rejected))
                 return
             }
             completion(.success(OwnerAuthorityStatus(
                 ownerArmed: ownerArmed,
-                executionReady: executionReady,
-                serviceState: serviceState,
+                authorityEpoch: authorityEpoch,
+                armedGeneration: armedGeneration,
+                absoluteExpiresAt: absoluteExpiresAt,
                 controlState: controlState,
-                controlGeneration: generation,
-                controlEpoch: controlEpoch
+                controlGeneration: generation
             )))
         }.resume()
     }
