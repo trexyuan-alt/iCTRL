@@ -464,7 +464,9 @@ class AppState: ObservableObject {
     func startOwnerControl() {
         guard !ownerControlBusy else { return }
         beginOwnerAuthorityTransientPolling(force: true)
-        guard ownerAuthorityState == .disarmed else {
+        guard ownerAuthorityState == .disarmed,
+              let ownerStatus = ownerAuthorityStatus,
+              ownerStatus.uiState == .disarmed else {
             serverError = "Owner ARM blocked: authoritative status is not DISARMED."
             refreshOwnerAuthorityStatus()
             return
@@ -483,7 +485,7 @@ class AppState: ObservableObject {
         }
 
         ownerControlBusy = true
-        client.arm { [weak self] result in
+        client.arm(expectedAuthorityEpoch: ownerStatus.authorityEpoch) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.ownerControlBusy = false

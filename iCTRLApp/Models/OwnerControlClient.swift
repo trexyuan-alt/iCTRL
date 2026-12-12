@@ -124,10 +124,11 @@ final class OwnerControlClient {
         return OwnerControlClient(credential: credential)
     }
 
-    func arm(completion: @escaping (Result<Void, Error>) -> Void) {
+    func arm(expectedAuthorityEpoch: UInt64, completion: @escaping (Result<Void, Error>) -> Void) {
         send(endpoint: "authority", payload: [
             "backend_identity": credential.identity,
             "action": "arm",
+            "expected_authority_epoch": expectedAuthorityEpoch,
         ], completion: completion)
     }
 

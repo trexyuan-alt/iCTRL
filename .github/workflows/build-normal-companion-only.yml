@@ -6,6 +6,7 @@ on:
       - owner-arm-ui-20261114
       - owner-arm-authoritative-refresh-20261117
       - owner-lifecycle-client-wiring-20261119
+      - owner-arm-epoch-contract-20261212
 
 permissions:
   contents: read
@@ -58,6 +59,10 @@ jobs:
           grep -F 'func service(_ action: OwnerServiceAction' iCTRLApp/Models/OwnerControlClient.swift
           grep -F '.appendingPathComponent(endpoint)' iCTRLApp/Models/OwnerControlClient.swift
           grep -F 'let authorityEpochNumber = obj["authority_epoch"] as? NSNumber' iCTRLApp/Models/OwnerControlClient.swift
+          grep -F 'func arm(expectedAuthorityEpoch: UInt64' iCTRLApp/Models/OwnerControlClient.swift
+          grep -F '"expected_authority_epoch": expectedAuthorityEpoch' iCTRLApp/Models/OwnerControlClient.swift
+          grep -F 'let ownerStatus = ownerAuthorityStatus' iCTRLApp/Models/AppState.swift
+          grep -F 'client.arm(expectedAuthorityEpoch: ownerStatus.authorityEpoch)' iCTRLApp/Models/AppState.swift
           grep -F 'let armedGenerationNumber = obj["armed_generation"] as? NSNumber' iCTRLApp/Models/OwnerControlClient.swift
           grep -F 'let absoluteExpiresAt = obj["absolute_expires_at"] as? String' iCTRLApp/Models/OwnerControlClient.swift
           grep -F 'client.service(.start)' iCTRLApp/Models/AppState.swift
